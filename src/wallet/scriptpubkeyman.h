@@ -612,6 +612,9 @@ private:
     // kept here so SignTransaction can build a FlatSigningProvider.
     DilithiumKeyMap m_map_dilithium_pubkeys GUARDED_BY(cs_desc_man);
     CryptedDilithiumKeyMap m_map_crypted_dilithium_keys GUARDED_BY(cs_desc_man);
+    // Computed Hash160(pubkey) -> the key id actually stored in the database,
+    // when those two ids differ. Migration deletes the stored row.
+    std::map<CKeyID, CKeyID> m_dilithium_db_keyid GUARDED_BY(cs_desc_man);
 
     //! keeps track of whether Unlock has run a thorough check before
     bool m_decryption_thoroughly_checked = false;
@@ -625,6 +628,7 @@ private:
     bool AddDilithiumKeyWithDB(WalletBatch& batch, const CKeyID& keyid, const std::vector<unsigned char>& vchPrivKey, const std::vector<unsigned char>& vchPubKey) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
     bool LoadDilithiumKey(const CKeyID& keyid, const std::vector<unsigned char>& vchPrivKey, const std::vector<unsigned char>& vchPubKey);
     bool GetDilithiumKey_Locked(const CKeyID& keyid, std::vector<unsigned char>& vchPrivKey) const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    bool DecryptStoredDilithiumSecret(const CKeyingMaterial& master_key, const std::vector<unsigned char>& crypted, const std::vector<unsigned char>& pubkey, const CKeyID& keyid, std::vector<unsigned char>& secret) const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
     bool HaveDilithiumKey_Locked(const CKeyID& keyid) const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 
     KeyMap GetKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);

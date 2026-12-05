@@ -303,6 +303,12 @@ struct CRecipient
     bool fSubtractFeeFromAmount;
 };
 
+enum class WalletUnlockStatus {
+    OK,
+    BAD_PASSPHRASE,
+    MIGRATION_FAILED,
+};
+
 class WalletRescanReserver; //forward declarations for ScanForWalletTransactions/RescanFromTime
 /**
  * A CWallet maintains a set of transactions and balances, and provides the ability to create new transactions.
@@ -311,8 +317,11 @@ class CWallet final : public WalletStorage, public interfaces::Chain::Notificati
 {
 private:
     CKeyingMaterial vMasterKey GUARDED_BY(cs_wallet);
+    bool m_dilithium_scrub_pending GUARDED_BY(cs_wallet){false};
+    WalletUnlockStatus m_unlock_status{WalletUnlockStatus::OK};
     bool Unlock(const CKeyingMaterial& vMasterKeyIn);
     bool MigratePlaintextDilithiumKeys() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool FinishDilithiumDatabaseScrub() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     friend class DilithiumEncryptionTest;
 
     std::vector<uint8_t> pq_private_key;
@@ -601,6 +610,8 @@ public:
     RecursiveMutex m_relock_mutex;
 
     bool Unlock(const SecureString& strWalletPassphrase);
+    WalletUnlockStatus GetUnlockStatus() const { return m_unlock_status; }
+    void NoteDilithiumScrubPending() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { m_dilithium_scrub_pending = true; }
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
     bool EncryptWallet(const SecureString& strWalletPassphrase);
 

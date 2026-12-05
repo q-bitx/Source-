@@ -9,6 +9,7 @@ database write) have no RPC that can inject those states. They are covered by
 dilithium_encryption_tests in the unit-test binary.
 """
 
+import hashlib
 import sqlite3
 import time
 from decimal import Decimal
@@ -44,6 +45,45 @@ def read_main(path):
         con.close()
 
 
+def wallet_files(directory):
+    directory = Path(directory)
+    names = ("wallet.dat", "wallet.dat-journal", "wallet.dat-wal")
+    return [directory / name for name in names if (directory / name).exists()]
+
+
+def secret_fragment(secret):
+    # The first 32 bytes are rho, which is also stored in the public key.
+    return secret[32:96]
+
+
+def assert_no_secret_material(paths, secrets):
+    for path in paths:
+        blob = path.read_bytes()
+        # The node holds an exclusive SQLite lock, so this is a direct read of
+        # the open database, journal, and WAL rather than a second connection.
+        assert b"\x05dilsk" not in blob
+        for secret in secrets:
+            assert secret not in blob
+            assert secret_fragment(secret) not in blob
+
+
+def spend_from(wallet, source, dest, amount):
+    coin = next(
+        entry for entry in wallet.listunspent(1)
+        if entry["address"] == source and Decimal(str(entry["amount"])) >= amount + Decimal("0.01")
+    )
+    result = wallet.send(
+        outputs={dest: str(amount)},
+        fee_rate=5,
+        options={
+            "inputs": [{"txid": coin["txid"], "vout": coin["vout"]}],
+            "add_inputs": False,
+            "change_address": source,
+        },
+    )
+    return result["txid"] if isinstance(result, dict) else result
+
+
 class DilithiumEncryptionTest(BitcoinTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser, legacy=False)
@@ -58,6 +98,10 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         self.skip_if_no_wallet()
 
     def mine(self, node, nblocks, address):
+        # A single-node restart drops the regtest connection. generatetoaddress
+        # waits for every node to have a peer before it returns.
+        if any(not peer.getpeerinfo() for peer in self.nodes):
+            self.connect_nodes(0, 1)
         # LWMA retargets from height 1 and ignores fPowNoRetargeting.
         # Blocks have to be 150 seconds apart or mining stalls.
         tip_time = node.getblockheader(node.getbestblockhash())["time"]
@@ -157,9 +201,11 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         assert_equal(Decimal(funded_after["confirmed"]), Decimal(funded["confirmed"]))
         self.log.info("PASS 12 addresses and balance survive encryption")
 
-        # 11. No plaintext dilsk records, and the secret bytes are gone from the rewritten database.
-        liz.unloadwallet()
+        # 11. No plaintext dilsk records, and the secret bytes are gone from the
+        # rewritten database while the node still has the wallet open.
         live_dir = Path(node.wallets_path) / "liz"
+        assert_no_secret_material(wallet_files(live_dir), secrets)
+        liz.unloadwallet()
         rows = read_main(live_dir / "wallet.dat")
         assert not any(b"dilsk" in key for key, _value in rows)
         assert any(b"dilpk" in key for key, _value in rows)
@@ -304,23 +350,168 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         assert len(native_hex) == 44
         self.log.info("PASS 7 native PQ witness address")
 
-        # 19. Backup and restore of the encrypted wallet.
+        # 19. Backup and restore, then spend the restored legacy and native keys.
+        liz.sendtoaddress(native, Decimal("1"), "", "", False, True, None, "unset", False, 5)
+        self.mine(node, 1, deposits[0])
         restore_parent = Path(node.datadir_path) / "restore-src"
         backed = liz.backupwallet(str(restore_parent))
+        backup_files = []
+        backup_root = Path(backed["backup_path"])
+        if backup_root.is_dir():
+            backup_files = [path for path in backup_root.rglob("wallet.dat*") if path.is_file() and not path.name.endswith("-shm")]
+        else:
+            backup_files = [backup_root]
+        assert backup_files
+        assert_no_secret_material(backup_files, secrets)
         liz.unloadwallet()
         node.restorewallet("lizrestored", backed["backup_path"])
         restored = node.get_wallet_rpc("lizrestored")
         assert_equal(restored.getaddressinfo(deposits[0])["ismine"], True)
-        restored.walletpassphrase(PASSPHRASE_2, 60)
+        assert_equal(restored.getaddressinfo(native)["ismine"], True)
+        restored.walletpassphrase(PASSPHRASE_2, 120)
         restored_address = restored.getnewaddress("", "pq")
         assert restored_address
-        self.log.info("PASS 19 backup and restore")
+        legacy_spend = spend_from(restored, deposits[0], restored.getnewaddress("", "dilithium-legacy"), Decimal("1"))
+        native_spend = spend_from(restored, native, restored.getnewaddress("", "pq-bech32"), Decimal("0.5"))
+        self.mine(node, 1, deposits[0])
+        self.sync_all()
+        assert restored.gettransaction(legacy_spend)["confirmations"] > 0
+        assert restored.gettransaction(native_spend)["confirmations"] > 0
+        self.log.info("PASS 19 backup, restore, and spend of restored legacy and native keys %s %s", legacy_spend, native_spend)
+
+        self.check_mismatched_keyid(node, restored)
+        self.check_wal_scrub(self.nodes[0])
 
         # 20 is the cross-binary check: a wallet written by unmodified v0.4.0
         # is opened by this binary. That needs both builds and is run outside
         # this process. Migration of a v0.4.0-style plaintext dilsk inside an
         # already encrypted wallet is wallet/test/dilithium_encryption_tests.
         self.log.info("PASS functional scenarios executable from this binary")
+
+    def check_mismatched_keyid(self, node, funder):
+        node.createwallet("mismatch")
+        mismatch = node.get_wallet_rpc("mismatch")
+        address = mismatch.getnewaddress("", "dilithium-legacy")
+        funder.sendtoaddress(address, Decimal("1"), "", "", False, True, None, "unset", False, 5)
+        self.mine(node, 1, address)
+        mismatch.unloadwallet()
+        wallet_path = Path(node.wallets_path) / "mismatch" / "wallet.dat"
+        snapshot = self.flip_dilithium_ids(wallet_path)
+        node.loadwallet("mismatch")
+        mismatch = node.get_wallet_rpc("mismatch")
+        mismatch.encryptwallet("mismatch-pass")
+        mismatch.unloadwallet()
+        self.insert_rows(wallet_path, snapshot)
+        node.loadwallet("mismatch")
+        mismatch = node.get_wallet_rpc("mismatch")
+        assert_equal(mismatch.getaddressinfo(address)["ismine"], True)
+        mismatch.walletpassphrase("mismatch-pass", 120)
+        assert_no_secret_material(wallet_files(wallet_path.parent), snapshot["secrets"])
+        spent = spend_from(mismatch, address, funder.getnewaddress("", "dilithium-legacy"), Decimal("0.2"))
+        self.mine(node, 1, address)
+        assert mismatch.gettransaction(spent)["confirmations"] > 0
+        mismatch.walletlock()
+        mismatch.walletpassphrase("mismatch-pass", 60)
+        assert_no_secret_material(wallet_files(wallet_path.parent), snapshot["secrets"])
+        mismatch.unloadwallet()
+        rows = read_main(wallet_path)
+        assert not any(b"dilsk" in key for key, _value in rows)
+        self.restart_node(0)
+        node = self.nodes[0]
+        node.loadwallet("mismatch")
+        mismatch = node.get_wallet_rpc("mismatch")
+        assert_equal(mismatch.getaddressinfo(address)["ismine"], True)
+        assert_no_secret_material(wallet_files(wallet_path.parent), snapshot["secrets"])
+        mismatch.walletpassphrase("mismatch-pass", 60)
+        assert_equal(mismatch.getaddressinfo(address)["ismine"], True)
+        self.log.info("PASS mismatched keyid plaintext row is removed and stays removed")
+
+    def check_wal_scrub(self, node):
+        node.createwallet("walprobe")
+        probe = node.get_wallet_rpc("walprobe")
+        probe.getnewaddress("", "dilithium-legacy")
+        probe.unloadwallet()
+        wallet_path = Path(node.wallets_path) / "walprobe" / "wallet.dat"
+        secrets = []
+        for key, value in read_main(wallet_path):
+            if b"dilsk" in key:
+                secret = secret_from_value(value)
+                assert len(secret) == DILITHIUM_SECRET_BYTES
+                secrets.append(secret)
+        assert secrets
+        con = sqlite3.connect(wallet_path)
+        mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        con.commit()
+        con.close()
+        assert mode.lower() == "wal"
+        node.loadwallet("walprobe")
+        probe = node.get_wallet_rpc("walprobe")
+        probe.encryptwallet("wal-pass")
+        assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
+        backup_parent = Path(node.datadir_path) / "wal-backup"
+        backed = probe.backupwallet(str(backup_parent))
+        backup_root = Path(backed["backup_path"])
+        backup_files = [path for path in backup_root.rglob("wallet.dat*") if path.is_file() and not path.name.endswith("-shm")]
+        assert backup_files
+        assert_no_secret_material(backup_files, secrets)
+        probe.unloadwallet()
+        assert not any(b"dilsk" in key for key, _value in read_main(wallet_path))
+        self.restart_node(0)
+        node = self.nodes[0]
+        node.loadwallet("walprobe")
+        wallet_path = Path(node.wallets_path) / "walprobe" / "wallet.dat"
+        assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
+        self.log.info("PASS live database, WAL, and backup contain no plaintext Dilithium key material")
+
+    def flip_dilithium_ids(self, path):
+        rows = read_main(path)
+        secrets = []
+        flipped = []
+        for key, value in rows:
+            if not any(token in key for token in (b"dilsk", b"dilpk", b"dilithiumkeymeta")):
+                continue
+            typ, off = read_compact(key, 0)
+            keyid = key[off:off + 20]
+            assert len(keyid) == 20
+            new_id = bytearray(keyid)
+            new_id[0] ^= 0xFF
+            new_key = key[:off] + bytes(new_id)
+            new_value = value
+            if typ == b"dilsk":
+                secret = secret_from_value(value)
+                assert len(secret) == DILITHIUM_SECRET_BYTES
+                assert value[-32:] == hashlib.sha256(hashlib.sha256(keyid + secret).digest()).digest()
+                new_hash = hashlib.sha256(hashlib.sha256(bytes(new_id) + secret).digest()).digest()
+                new_value = value[:-32] + new_hash
+                secrets.append(secret)
+            flipped.append((new_key, new_value))
+        assert secrets
+        return {"rows": flipped, "secrets": secrets}
+
+    def insert_rows(self, path, snapshot):
+        con = sqlite3.connect(path)
+        try:
+            con.executemany("INSERT INTO main(key, value) VALUES (?, ?)", snapshot["rows"])
+            con.commit()
+        finally:
+            con.close()
+
+
+def read_compact(buf, off):
+    n = buf[off]
+    off += 1
+    if n < 253:
+        length = n
+    elif n == 253:
+        length = int.from_bytes(buf[off:off + 2], "little")
+        off += 2
+    elif n == 254:
+        length = int.from_bytes(buf[off:off + 4], "little")
+        off += 4
+    else:
+        length = int.from_bytes(buf[off:off + 8], "little")
+        off += 8
+    return buf[off:off + length], off + length
 
 
 if __name__ == "__main__":

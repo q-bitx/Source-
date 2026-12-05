@@ -74,6 +74,9 @@ const std::string DILITHIUM_PUBKEY{"dilpk"};
 // Dilithium key storage keys for descriptor wallets (using different names to avoid conflicts)
 const std::string DILITHIUM_CRYPTED_KEY{"dilithiumckey"};
 const std::string DILITHIUM_KEYMETA{"dilithiumkeymeta"};
+// Set in the same transaction that deletes plaintext Dilithium secrets.
+// Cleared only after the database file, journal, and WAL have been rewritten.
+const std::string DILITHIUM_SCRUB{"dilscrub"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS, DILITHIUM_PUBKEY, DILITHIUM_KEY, DILITHIUM_CRYPTED_KEY, DILITHIUM_KEYMETA};
 } // namespace DBKeys
 
@@ -191,31 +194,80 @@ bool WalletBatch::WriteDilithiumKeyByID(const CKeyID& keyID, const std::vector<u
     return WriteIC(key, std::make_pair(vchPrivKey, Hash(vchKey)), false);
 }
 
-bool WalletBatch::WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta)
+bool WalletBatch::WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta, const CKeyID& plaintext_record_id)
 {
-    // Create a unique key for this encrypted Dilithium key using the key ID
+    const CKeyID record_id = plaintext_record_id.IsNull() ? keyID : plaintext_record_id;
     const auto key = std::make_pair(DBKeys::DILITHIUM_CRYPTED_KEY, keyID);
-    
-    // Preserve metadata written with the original plaintext key.
-    CKeyMetadata existing_meta;
-    if (!m_batch->Read(std::make_pair(DBKeys::DILITHIUM_KEYMETA, keyID), existing_meta)) {
-        if (!WriteIC(std::make_pair(DBKeys::DILITHIUM_KEYMETA, keyID), keyMeta, false)) {
+
+    // A different ciphertext already stored under the computed id is a
+    // conflict. Leave the original plaintext row in place.
+    std::pair<std::vector<unsigned char>, uint256> existing_crypted;
+    const bool have_crypted = m_batch->Read(key, existing_crypted);
+    if (have_crypted && existing_crypted.first != vchCryptedSecret) {
+        return false;
+    }
+
+    if (record_id != keyID) {
+        std::vector<unsigned char> old_pub;
+        std::vector<unsigned char> new_pub;
+        const bool have_old_pub = m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, record_id), old_pub);
+        const bool have_new_pub = m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, keyID), new_pub);
+        if (have_old_pub && (!have_new_pub || old_pub != new_pub)) {
             return false;
         }
     }
 
-    // Compute a checksum of the encrypted key
-    uint256 checksum = Hash(vchCryptedSecret);
+    CKeyMetadata existing_meta;
+    if (!m_batch->Read(std::make_pair(DBKeys::DILITHIUM_KEYMETA, keyID), existing_meta)) {
+        CKeyMetadata source = keyMeta;
+        if (record_id != keyID) {
+            m_batch->Read(std::make_pair(DBKeys::DILITHIUM_KEYMETA, record_id), source);
+        }
+        if (!WriteIC(std::make_pair(DBKeys::DILITHIUM_KEYMETA, keyID), source, false)) {
+            return false;
+        }
+    }
 
-    if (!WriteIC(key, std::make_pair(vchCryptedSecret, checksum), true)) {
+    if (!have_crypted) {
+        uint256 checksum = Hash(vchCryptedSecret);
+        if (!WriteIC(key, std::make_pair(vchCryptedSecret, checksum), false)) {
+            return false;
+        }
+    }
+
+    // Delete the plaintext row that was actually stored, then the computed id
+    // in case both rows exist. A missing row still counts as deleted.
+    if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_KEY, record_id))) {
         return false;
     }
-    // Erase the plaintext secret only after the encrypted record is stored.
-    // Deleting a missing plaintext record still succeeds.
-    if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_KEY, keyID))) {
-        return false;
+    if (record_id != keyID) {
+        if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_KEY, keyID))) {
+            return false;
+        }
+        std::vector<unsigned char> old_pub;
+        std::vector<unsigned char> new_pub;
+        if (m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, record_id), old_pub) &&
+            m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, keyID), new_pub) &&
+            old_pub == new_pub) {
+            if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_PUBKEY, record_id))) {
+                return false;
+            }
+        }
+        if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_KEYMETA, record_id))) {
+            return false;
+        }
     }
     return true;
+}
+
+bool WalletBatch::WriteDilithiumScrubPending()
+{
+    return WriteIC(DBKeys::DILITHIUM_SCRUB, uint8_t{1}, true);
+}
+
+bool WalletBatch::EraseDilithiumScrubPending()
+{
+    return EraseIC(DBKeys::DILITHIUM_SCRUB);
 }
 
 bool WalletBatch::WriteCryptedKey(const CPubKey& vchPubKey,
@@ -606,12 +658,12 @@ bool LoadDilithiumKey(CWallet* pwallet, DataStream& ssKey, DataStream& ssValue, 
             uint160 computed_keyid_hash = dilPubKey.GetID();
             CKeyID computed_keyid = CKeyID(computed_keyid_hash);
             if (computed_keyid != keyid) {
-                // Keyid mismatch - use the computed one from pubkey (this is the correct one)
-                LogPrintf("WARNING: Dilithium keyid mismatch in DB. DB keyid=%s, computed from pubkey=%s. Using computed keyid.\n",
+                // Keep the stored id. The descriptor manager indexes the key by
+                // Hash160(pubkey) and deletes this original row on migration.
+                LogPrintf("WARNING: Dilithium keyid mismatch in DB. DB keyid=%s, computed from pubkey=%s. Keeping the stored record id for migration.\n",
                     HexStr(keyid), HexStr(computed_keyid));
-                keyid = computed_keyid;
             }
-            
+
             bool attached = false;
             for (ScriptPubKeyMan* spk_man : pwallet->GetAllScriptPubKeyMans()) {
                 DescriptorScriptPubKeyMan* desc_spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man);
@@ -620,8 +672,8 @@ bool LoadDilithiumKey(CWallet* pwallet, DataStream& ssKey, DataStream& ssValue, 
                         strErr = "Error reading wallet database: Failed to load Dilithium key into descriptor wallet";
                         return false;
                     }
-                    // Also update wallet's map_dilithium_pub for compatibility
                     pwallet->map_dilithium_pub[keyid] = vchPubKey;
+                    pwallet->map_dilithium_pub[computed_keyid] = vchPubKey;
                     attached = true;
                     break;
                 }
@@ -708,6 +760,15 @@ bool LoadDilithiumCryptedKey(CWallet* pwallet, DataStream& ssKey, DataStream& ss
         }
         return false;
     }
+    return true;
+}
+
+bool LoadDilithiumScrub(CWallet* pwallet, DataStream& ssKey, DataStream& ssValue, std::string& strErr)
+{
+    (void)ssKey;
+    (void)ssValue;
+    (void)strErr;
+    pwallet->NoteDilithiumScrubPending();
     return true;
 }
 
@@ -904,7 +965,8 @@ static DBErrors LoadLegacyWalletRecords(CWallet* pwallet, DatabaseBatch& batch, 
             DBKeys::DILITHIUM_KEY,           // "dilsk"
             DBKeys::DILITHIUM_PUBKEY,        // "dilpk"
             DBKeys::DILITHIUM_CRYPTED_KEY,   // "dilithiumckey"
-            DBKeys::DILITHIUM_KEYMETA        // "dilithiumkeymeta"
+            DBKeys::DILITHIUM_KEYMETA,       // "dilithiumkeymeta"
+            DBKeys::DILITHIUM_SCRUB          // "dilscrub"
         };
         
         std::unordered_set<std::string> legacy_types_excluding_dilithium;
@@ -1371,6 +1433,7 @@ static DBErrors LoadDescriptorWalletRecords(CWallet* pwallet, DatabaseBatch& bat
         desc_res.m_result = worse(desc_res.m_result, LoadRecords(pwallet, batch, DBKeys::DILITHIUM_KEY, load_ok(LoadDilithiumKey)).m_result);
         desc_res.m_result = worse(desc_res.m_result, LoadRecords(pwallet, batch, DBKeys::DILITHIUM_CRYPTED_KEY, load_ok(LoadDilithiumCryptedKey)).m_result);
         desc_res.m_result = worse(desc_res.m_result, LoadRecords(pwallet, batch, DBKeys::DILITHIUM_KEYMETA, load_ok(LoadDilithiumKeyMeta)).m_result);
+        desc_res.m_result = worse(desc_res.m_result, LoadRecords(pwallet, batch, DBKeys::DILITHIUM_SCRUB, load_ok(LoadDilithiumScrub)).m_result);
     }
 
     if (desc_res.m_result <= DBErrors::NONCRITICAL_ERROR) {

@@ -2188,7 +2188,7 @@ bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master
             const std::vector<unsigned char>& pubkey = mi.second.first;
             const std::vector<unsigned char>& crypted_secret = mi.second.second;
             std::vector<unsigned char> secret;
-            if (!DecryptDilithiumSecret(master_key, crypted_secret, pubkey, mi.first, secret)) {
+            if (!DecryptStoredDilithiumSecret(master_key, crypted_secret, pubkey, mi.first, secret)) {
                 keyFail = true;
                 break;
             }
@@ -2543,10 +2543,11 @@ bool DescriptorScriptPubKeyMan::LoadDilithiumKey(const CKeyID& keyid, const std:
     // Store the key with the correct keyid derived from the Dilithium pubkey
     CKeyID actual_keyid = computed_keyid;
     if (actual_keyid != keyid) {
-        LogPrintf("WARNING: Dilithium keyid mismatch in LoadDilithiumKey. Passed keyid=%s, computed from pubkey=%s. Using computed keyid.\n",
+        LogPrintf("WARNING: Dilithium keyid mismatch in LoadDilithiumKey. Passed keyid=%s, computed from pubkey=%s. Using computed keyid and remembering the stored record id.\n",
             HexStr(keyid), HexStr(actual_keyid));
+        m_dilithium_db_keyid[actual_keyid] = keyid;
     }
-    
+
     // Store the key in memory with the correct keyid
     m_map_dilithium_keys[actual_keyid] = vchPrivKey;
     m_map_dilithium_pubkeys[actual_keyid] = vchPubKey;
@@ -2573,6 +2574,7 @@ bool DescriptorScriptPubKeyMan::LoadCryptedDilithiumKey(const CKeyID& keyid, con
     if (stored_id != keyid) {
         LogPrintf("WARNING: encrypted Dilithium keyid mismatch. DB keyid=%s, computed=%s. Using computed keyid.\n",
                   HexStr(keyid), HexStr(computed));
+        m_dilithium_db_keyid[stored_id] = keyid;
     }
     if (vchCryptedSecret.empty()) {
         LogPrintf("ERROR: empty encrypted Dilithium secret for %s\n", HexStr(stored_id));
@@ -2597,7 +2599,29 @@ void DescriptorScriptPubKeyMan::WipePlaintextDilithiumKeys()
             memory_cleanse(entry.second.data(), entry.second.size());
         }
     }
+    for (const auto& entry : m_map_dilithium_keys) {
+        m_dilithium_db_keyid.erase(entry.first);
+    }
     m_map_dilithium_keys.clear();
+}
+
+bool DescriptorScriptPubKeyMan::DecryptStoredDilithiumSecret(const CKeyingMaterial& master_key, const std::vector<unsigned char>& crypted, const std::vector<unsigned char>& pubkey, const CKeyID& keyid, std::vector<unsigned char>& secret) const
+{
+    AssertLockHeld(cs_desc_man);
+    if (DecryptDilithiumSecret(master_key, crypted, pubkey, keyid, secret)) {
+        return true;
+    }
+    const auto db_id = m_dilithium_db_keyid.find(keyid);
+    if (db_id == m_dilithium_db_keyid.end() || db_id->second == keyid) {
+        return false;
+    }
+    if (!secret.empty()) {
+        memory_cleanse(secret.data(), secret.size());
+        secret.clear();
+    }
+    // Ciphertext written by a build that used the stored key id as the IV
+    // still has to decrypt. New ciphertext uses the public-key hash IV.
+    return DecryptDilithiumSecret(master_key, crypted, pubkey, db_id->second, secret);
 }
 
 bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMaterial& master_key, WalletBatch& batch, bool wipe_plaintext)
@@ -2609,6 +2633,7 @@ bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMater
 
     struct StagedKey {
         CKeyID id;
+        CKeyID record_id;
         std::vector<unsigned char> pubkey;
         std::vector<unsigned char> crypted;
     };
@@ -2639,7 +2664,12 @@ bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMater
             return false;
         }
         memory_cleanse(roundtrip.data(), roundtrip.size());
-        staged.push_back(StagedKey{keyid, pubkey, std::move(crypted)});
+        CKeyID record_id = keyid;
+        const auto db_id = m_dilithium_db_keyid.find(keyid);
+        if (db_id != m_dilithium_db_keyid.end()) {
+            record_id = db_id->second;
+        }
+        staged.push_back(StagedKey{keyid, record_id, pubkey, std::move(crypted)});
     }
 
     // Database writes happen before any plaintext is removed from memory.
@@ -2648,7 +2678,7 @@ bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMater
             return false;
         }
         CKeyMetadata meta(GetTime());
-        if (!batch.WriteCryptedDilithiumKeyByID(item.id, item.crypted, meta)) {
+        if (!batch.WriteCryptedDilithiumKeyByID(item.id, item.crypted, meta, item.record_id)) {
             return false;
         }
     }
@@ -2694,7 +2724,7 @@ bool DescriptorScriptPubKeyMan::GetDilithiumKeys(const CKeyID& keyid, std::vecto
             vchPubKey = mi_enc->second.first;
             const std::vector<unsigned char>& crypted_secret = mi_enc->second.second;
             if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
-                    return DecryptDilithiumSecret(encryption_key, crypted_secret, vchPubKey, keyid, vchPrivKey);
+                    return DecryptStoredDilithiumSecret(encryption_key, crypted_secret, vchPubKey, keyid, vchPrivKey);
                 })) {
                 if (!vchPrivKey.empty()) memory_cleanse(vchPrivKey.data(), vchPrivKey.size());
                 vchPrivKey.clear();

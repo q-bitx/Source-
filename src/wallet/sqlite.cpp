@@ -19,6 +19,10 @@
 #include <sqlite3.h>
 #include <stdint.h>
 
+#include <util/fs.h>
+
+#include <algorithm>
+#include <cstdio>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -417,11 +421,82 @@ if (ret != SQLITE_OK) {
     }
 }
 
+static bool DiscardRollbackJournal(const fs::path& path)
+{
+    std::error_code ec;
+    if (!fs::exists(path, ec) || ec) return !ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) return false;
+    if (size > 0) {
+        FILE* fp = fsbridge::fopen(path, "r+b");
+        if (!fp) return false;
+        std::vector<unsigned char> zeros(4096, 0);
+        uint64_t left = size;
+        bool ok = true;
+        while (left > 0) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(left, zeros.size()));
+            if (fwrite(zeros.data(), 1, n, fp) != n) {
+                ok = false;
+                break;
+            }
+            left -= n;
+        }
+        if (ok && fflush(fp) != 0) ok = false;
+        fclose(fp);
+        if (!ok) return false;
+    }
+    fs::remove(path, ec);
+    return !fs::exists(path);
+}
+
+static bool WalIsTruncated(const fs::path& path)
+{
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return !ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) return false;
+    if (size == 0) return true;
+    LogPrintf("ERROR: wallet WAL still contains %llu bytes after checkpoint\n", static_cast<unsigned long long>(size));
+    return false;
+}
+
 bool SQLiteDatabase::Rewrite(const char* skip)
 {
-    // Rewrite the database using the VACUUM command: https://sqlite.org/lang_vacuum.html
-    int ret = sqlite3_exec(m_db, "VACUUM", nullptr, nullptr, nullptr);
-    return ret == SQLITE_OK;
+    (void)skip;
+    if (!m_db) return false;
+    // secure_delete makes VACUUM overwrite deleted pages. A WAL checkpoint
+    // with TRUNCATE drops pages that VACUUM does not remove from the WAL.
+    // This rewrites the open database, its rollback journal, and its WAL.
+    // It does not erase SSD blocks, older backups, or external snapshots.
+    int ret = sqlite3_exec(m_db, "PRAGMA secure_delete = ON", nullptr, nullptr, nullptr);
+    if (ret != SQLITE_OK) {
+        LogPrintf("ERROR: wallet secure_delete failed: %s\n", sqlite3_errmsg(m_db));
+        return false;
+    }
+    auto checkpoint = [&]() {
+        int log_frames = 0;
+        int ckpt_frames = 0;
+        const int rc = sqlite3_wal_checkpoint_v2(m_db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, &log_frames, &ckpt_frames);
+        if (rc != SQLITE_OK) {
+            LogPrintf("ERROR: wallet WAL checkpoint failed: %s\n", sqlite3_errmsg(m_db));
+            return false;
+        }
+        return true;
+    };
+    if (!checkpoint()) return false;
+    ret = sqlite3_exec(m_db, "VACUUM", nullptr, nullptr, nullptr);
+    if (ret != SQLITE_OK) {
+        LogPrintf("ERROR: wallet VACUUM failed: %s\n", sqlite3_errmsg(m_db));
+        return false;
+    }
+    if (!checkpoint()) return false;
+    const fs::path db_path{m_file_path};
+    if (!DiscardRollbackJournal(db_path.string() + "-journal")) {
+        LogPrintf("ERROR: wallet rollback journal could not be discarded\n");
+        return false;
+    }
+    if (!WalIsTruncated(db_path.string() + "-wal")) return false;
+    return true;
 }
 
 bool SQLiteDatabase::Backup(const std::string& dest) const
