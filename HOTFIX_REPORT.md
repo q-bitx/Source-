@@ -69,9 +69,13 @@ Record types stay `dilsk`, `dilpk`, `dilithiumckey`, `dilithiumkeymeta`. No form
 
 `encryptwallet` returns false, and does not mark the wallet encrypted, when a non-descriptor wallet holds `map_dilithium_priv` or `pq_private_key`, or when a descriptor wallet holds `pq_private_key` or a legacy secret that no descriptor manager owns. Legacy PQ encryption was not added.
 
-Unlock of a wallet that still has plaintext `dilsk` (the v0.4.0 `encryptwallet` result) encrypts those keys in one transaction, then runs the existing `Rewrite()` / SQLite VACUUM. If VACUUM fails, the logical records are already encrypted and unlock still succeeds; a warning is logged. Slack in the SQLite file is the residual risk in that case.
+Unlock of a wallet that still has plaintext `dilsk` (the v0.4.0 `encryptwallet` result) encrypts those keys in one transaction, then runs `Rewrite()`. That rewrite turns on `secure_delete`, truncates the WAL, runs VACUUM, and discards the rollback journal. If the rewrite does not finish, unlock returns false, the wallet stays locked, and the next load or unlock retries the rewrite. A failed rewrite is not reported as success.
 
-A corrupt crypted row or a key id that does not match `Hash160(pubkey)` is not deleted. Load indexes a mismatched id under the hash of the stored public key. An empty ciphertext is rejected.
+One public key can be stored under several database ids. Load keeps every id. Migration checks that every row is the same key pair, writes the encrypted record, and deletes all of those plaintext rows in the same transaction. If the secrets or public keys disagree, or an existing ciphertext is different, the transaction is aborted: no row is deleted and unlock is not success.
+
+`walletpassphrase` and `walletpassphrasechange` each start from a failed-authentication status. A wrong passphrase on that call is -14. A migration or cleanup failure on that call is -4. A previous call does not decide the next one.
+
+A corrupt crypted row is not deleted. An empty ciphertext is rejected.
 
 ## Before and after
 
@@ -101,14 +105,11 @@ A corrupt crypted row or a key id that does not match `Hash160(pubkey)` is not d
 | 16 | `walletpassphrasechange`, old passphrase rejected | PASS | same |
 | 17 | Unload and load | PASS | same |
 | 18 | Daemon restart | PASS | same |
-| 19 | `backupwallet` / `restorewallet`, new address after unlock | PASS | same |
-| 20 | Wallet files written by unmodified v0.4.0 | PASS | `evidence/compat-v040-wallet.py`, `evidence/compat-continue.py` |
+| 19 | Backup, restore, and spend of the restored legacy and native keys | PASS | same |
+| 20 | Wallet files written by unmodified v0.4.0 | external check | `evidence/compat-v040-wallet.py`, `evidence/compat-continue.py` |
 | 21–22 | Locked wallet sees an incoming payment | PASS | functional test |
-| 23 | Same spend as 13 | PASS | functional test |
 | 24 | `pqsendtoaddress` of the change output | PASS | functional test |
 | 25 | `sendmany` | PASS | functional test |
-| 26 | Same spend as 13 | PASS | functional test |
-| 27 | Same change spend as 24 | PASS | functional test |
 | 28 | Second node accepts the mined transaction | PASS | functional test |
 | 29 | Locked `getnewaddress` returns -13 | PASS | functional test |
 | 30 | Locked `sendtoaddress` returns -13 | PASS | functional test |
@@ -117,10 +118,15 @@ A corrupt crypted row or a key id that does not match `Hash160(pubkey)` is not d
 | 33 | Wrong master key and corrupt ciphertext fail | PASS | `wrong_key_corrupt_ciphertext_and_swapped_pubkey_fail` |
 | 34 | Ciphertext with a swapped public key fails | PASS | same unit test |
 | 35 | A failed database write is not reported as success; plaintext remains | PASS | `database_write_failure_keeps_plaintext_and_is_not_success` |
+| — | 1, 2, and 5 plaintext ids of one key: first unlock deletes all of them, backup has no `dilsk`, spend and restart keep the address and the funds | this run | `wallet_dilithium_encryption.py`, `several_plaintext_keyids_of_one_key_are_deleted_together` |
+| — | Conflicting plaintext aliases are kept and unlock is not success | this run | `conflicting_plaintext_aliases_are_kept` |
+| — | After a migration error, `walletpassphrasechange` with the wrong old passphrase is a bad passphrase; the correct passphrase still reports the migration error until the database fault is gone | this run | `passphrase_change_does_not_reuse_migration_status` |
 
-Scenario 20 detail. An unencrypted v0.4.0 wallet opened on the hotfix binary, `ismine` was true, and `getnewaddress` returned a new address. An encrypted v0.4.0 wallet still contained `dilsk` (old `encryptwallet` does not encrypt Dilithium keys, then the process stopped). The hotfix binary loaded it, `ismine` was true while locked, unlock migrated the keys, `getnewaddress` returned `27uWWZSu9LFeuKg2w3PNwFd7PqrztyGJwwf`, and the database then had `dilsk=0`, `dilpk=2`, `dilithiumckey=2`.
+Rows 23, 26, and 27 were the same spends as rows 13 and 24. They are not separate checks.
 
-Extra unit cases, all PASS: IV construction, sign/verify round trip, legacy IV decrypt, full descriptor `encryptwallet`, unlock migration, legacy wallet refuses Dilithium secrets, corrupt rows are not deleted.
+Scenario 20 is an external cross-binary check from an earlier run. It is not part of this regression and is not a new fixture.
+
+Extra unit cases: IV construction, sign/verify round trip, legacy IV decrypt, full descriptor `encryptwallet`, unlock migration, legacy wallet refuses Dilithium secrets, corrupt rows are not deleted, one mismatched key id, and a failed rewrite.
 
 Mining instruction on the debug binary, height 0:
 
@@ -136,7 +142,7 @@ PASS. Observed address `27q2AnZMGkfqYPbDFfwrUzXMg8fozvTh9xL` (not `rdil1`). The 
 
 | Test | Result |
 | --- | --- |
-| `build-debug/dilithium_wallet_tests` (9 cases) | PASS, exit 0 |
+| `build-debug/dilithium_wallet_tests` (14 cases) | PASS, no errors, exit 0 |
 | `feature_pq_rpc_safety.py --descriptors` | PASS |
 | `wallet_pq_send.py --descriptors` | PASS on the rerun after the release compile finished. The first run died in the output-capacity search with `http.client.CannotSendRequest` while the release build was using the CPUs. The node had not aborted. |
 | `feature_pool_gbt_p0.py` | PASS |
@@ -169,10 +175,10 @@ Release configure and build finished with exit 0.
 
 | Binary | SHA-256 |
 | --- | --- |
-| `build-debug/qbitx` | `242c40468c10894995170ba8af2a06de50efc85312a41b7923e7145436c78cf9` |
-| `build-debug/qbitx-cli` | `e08f02c4049d1cfebac3c14a1fdfddca3f30da0e24b0815ffb3d6d90192e5581` |
-| `build-release/qbitx` | `7c4275885933fd5aa0aafec10306044409fbfafad341326b679bcdc56f2c6e11` |
-| `build-release/qbitx-cli` | `f7ac3aed0c580781d5852862b237eaddaee6a9766df50444d44b96a47fdf6597` |
+| `build-debug/qbitx` | `77a104d7cf168e32c5a284ccf1a1fb9018fb53de07acd9863152c21a6c1dca38` |
+| `build-debug/qbitx-cli` | `10b91160139cad73988301028608106eeb6105a14e58f1479a8d3324ef4d505a` |
+| `build-release/qbitx` | `327e7ce88796104d75257a6eb5a099c35c1f7691f0ebf86c1f13668e10db963a` |
+| `build-release/qbitx-cli` | `de900988872604d8f96c46fbf96da3ddce62c439325de3a7bdd71ed4782cf1ca` |
 
 Paths:
 
@@ -191,7 +197,7 @@ A non-descriptor wallet that holds a Dilithium secret or `pq_private_key` cannot
 
 ## Residual risks
 
-- If `Rewrite()` / VACUUM fails after a successful migration, logical records are encrypted and the function still returns true. Unused SQLite pages can retain old bytes until a later VACUUM.
+- `Rewrite()` does not promise that an SSD, a copy-on-write snapshot, or a backup taken before the migration has lost the old bytes.
 - `src/vendor/pq_wallet` is not shipped in this binary and still has the 160-to-256 conversion.
 - A failure inside `Encrypt()` after the database transaction has started still aborts the transaction and then `assert(false)`, which is the existing Core behaviour for that path. The mock write-failure test covers the path that returns false without that assert.
 - `wallet_encryption.py`, `mining_basic.py`, `mining_getblocktemplate_longpoll.py` and `feature_pq_witness_mempool_rpc.py` fail on this fork for the reasons in the table above. Those failures are outside this wallet change.
@@ -208,6 +214,4 @@ A non-descriptor wallet that holds a Dilithium secret or `pq_private_key` cannot
 
 ## Status
 
-**RELEASE READY**
-
-The wallet scenarios 1–35 passed on the debug build with asserts enabled. The mining three-liner and encrypted address creation also passed on the release build. The four failing upstream scripts fail on existing fork rules (classic addresses disabled, coinbase must be a PQ address, broken `generate()` wrapper) and do not exercise a failure of this change.
+The duplicate scenario rows and the earlier “scenarios 1–35 passed” claim are removed. On this change, `dilithium_wallet_tests` passed 14 cases, `wallet_dilithium_encryption.py` passed, and `evidence/release-final-smoke.py` printed `SMOKE_OK`. The four upstream scripts that fail do so on existing fork rules (classic addresses disabled, coinbase must be a PQ address, broken `generate()` wrapper).

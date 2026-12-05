@@ -12,6 +12,7 @@
 #include <key.h>
 
 #include <stdint.h>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -257,9 +258,10 @@ public:
     bool WriteDilithiumKey(const CKeyID& keyid, const std::vector<unsigned char>& vchPubKey, const std::vector<unsigned char>& vchPrivKey);
     // Dilithium key storage methods for descriptor wallets
     bool WriteDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchPrivKey, const CKeyMetadata& keyMeta);
-    // plaintext_record_id is the key id stored on the plaintext row. A null id
-    // means that row uses keyID. A different id is erased in this same write.
-    bool WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta, const CKeyID& plaintext_record_id = CKeyID());
+    // plaintext_record_id and alias_ids are the database ids of the plaintext
+    // rows for this key. Every one of them is erased in this same write.
+    // A null plaintext_record_id means the only row uses keyID.
+    bool WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta, const CKeyID& plaintext_record_id = CKeyID(), std::span<const CKeyID> alias_ids = {});
     bool WriteDilithiumScrubPending();
     bool EraseDilithiumScrubPending();
     bool WriteDilithiumPubKey(const CKeyID& keyID, const std::vector<unsigned char>& vchPubKey);

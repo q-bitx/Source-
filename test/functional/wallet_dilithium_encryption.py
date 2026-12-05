@@ -248,7 +248,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         self.mine(node, 1, deposits[0])
         self.sync_all()
         assert liz.gettransaction(sent)["confirmations"] > 0
-        self.log.info("PASS 13/23/26 sendtoaddress spends the pre-encrypt UTXO %s", sent)
+        self.log.info("PASS 13 sendtoaddress spends the pre-encrypt UTXO %s", sent)
 
         # 27. Spend the PQ change from that send.
         decoded = node.decoderawtransaction(liz.gettransaction(sent)["hex"])
@@ -269,7 +269,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         change_recipient = liz.getnewaddress("", "dilithium-legacy")
         change_tx = liz.pqsendtoaddress(change_address, change_recipient, 1, "normal")
         change_txid = change_tx["txids"][0]
-        self.log.info("PASS 24/27 pqsendtoaddress change spend %s", change_txid)
+        self.log.info("PASS 24 pqsendtoaddress change spend %s", change_txid)
 
         # 25. sendmany from the remaining funds.
         many_a = liz.getnewaddress("", "dilithium-legacy")
@@ -379,7 +379,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         assert restored.gettransaction(native_spend)["confirmations"] > 0
         self.log.info("PASS 19 backup, restore, and spend of restored legacy and native keys %s %s", legacy_spend, native_spend)
 
-        self.check_mismatched_keyid(node, restored)
+        self.check_plaintext_aliases(node, restored)
         self.check_wal_scrub(self.nodes[0])
 
         # 20 is the cross-binary check: a wallet written by unmodified v0.4.0
@@ -388,43 +388,65 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         # already encrypted wallet is wallet/test/dilithium_encryption_tests.
         self.log.info("PASS functional scenarios executable from this binary")
 
-    def check_mismatched_keyid(self, node, funder):
-        node.createwallet("mismatch")
-        mismatch = node.get_wallet_rpc("mismatch")
-        address = mismatch.getnewaddress("", "dilithium-legacy")
-        funder.sendtoaddress(address, Decimal("1"), "", "", False, True, None, "unset", False, 5)
-        self.mine(node, 1, address)
-        mismatch.unloadwallet()
-        wallet_path = Path(node.wallets_path) / "mismatch" / "wallet.dat"
-        snapshot = self.flip_dilithium_ids(wallet_path)
-        node.loadwallet("mismatch")
-        mismatch = node.get_wallet_rpc("mismatch")
-        mismatch.encryptwallet("mismatch-pass")
-        mismatch.unloadwallet()
-        self.insert_rows(wallet_path, snapshot)
-        node.loadwallet("mismatch")
-        mismatch = node.get_wallet_rpc("mismatch")
-        assert_equal(mismatch.getaddressinfo(address)["ismine"], True)
-        mismatch.walletpassphrase("mismatch-pass", 120)
-        assert_no_secret_material(wallet_files(wallet_path.parent), snapshot["secrets"])
-        spent = spend_from(mismatch, address, funder.getnewaddress("", "dilithium-legacy"), Decimal("0.2"))
-        self.mine(node, 1, address)
-        assert mismatch.gettransaction(spent)["confirmations"] > 0
-        mismatch.walletlock()
-        mismatch.walletpassphrase("mismatch-pass", 60)
-        assert_no_secret_material(wallet_files(wallet_path.parent), snapshot["secrets"])
-        mismatch.unloadwallet()
-        rows = read_main(wallet_path)
-        assert not any(b"dilsk" in key for key, _value in rows)
+    def check_plaintext_aliases(self, node, funder):
+        # One computed key id with 1, 2, and 5 stored plaintext ids.
+        prepared = []
+        for count in (1, 2, 5):
+            name = f"alias{count}"
+            node.createwallet(name)
+            wallet = node.get_wallet_rpc(name)
+            address = wallet.getnewaddress("", "dilithium-legacy")
+            funder.sendtoaddress(address, Decimal("1"), "", "", False, True, None, "unset", False, 5)
+            self.mine(node, 1, address)
+            wallet.unloadwallet()
+            wallet_path = Path(node.wallets_path) / name / "wallet.dat"
+            aliases = []
+            for salt in range(1, count + 1):
+                aliases.extend(self.alias_rows(wallet_path, salt)["rows"])
+            secrets = self.alias_rows(wallet_path, 1)["secrets"]
+            node.loadwallet(name)
+            wallet = node.get_wallet_rpc(name)
+            wallet.encryptwallet(f"{name}-pass")
+            wallet.unloadwallet()
+            self.insert_rows(wallet_path, {"rows": aliases})
+            node.loadwallet(name)
+            wallet = node.get_wallet_rpc(name)
+            assert_equal(wallet.getaddressinfo(address)["ismine"], True)
+            balance_before = wallet.getbalance()
+            wallet.walletpassphrase(f"{name}-pass", 120)
+            assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
+            backup_parent = Path(node.datadir_path) / f"{name}-backup"
+            backed = wallet.backupwallet(str(backup_parent))
+            backup_files = [path for path in Path(backed["backup_path"]).rglob("wallet.dat*") if path.is_file() and not path.name.endswith("-shm")]
+            assert backup_files
+            assert_no_secret_material(backup_files, secrets)
+            for backup_dat in backup_files:
+                if backup_dat.name == "wallet.dat":
+                    assert not any(b"dilsk" in key for key, _value in read_main(backup_dat))
+            spent = spend_from(wallet, address, funder.getnewaddress("", "dilithium-legacy"), Decimal("0.2"))
+            self.mine(node, 1, address)
+            assert wallet.gettransaction(spent)["confirmations"] > 0
+            assert wallet.getbalance() < balance_before
+            wallet.walletlock()
+            wallet.walletpassphrase(f"{name}-pass", 60)
+            assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
+            wallet.unloadwallet()
+            assert not any(b"dilsk" in key for key, _value in read_main(wallet_path))
+            prepared.append((name, address, secrets, wallet_path))
+            self.log.info("PASS %s plaintext aliases removed on the first unlock", count)
+
         self.restart_node(0)
         node = self.nodes[0]
-        node.loadwallet("mismatch")
-        mismatch = node.get_wallet_rpc("mismatch")
-        assert_equal(mismatch.getaddressinfo(address)["ismine"], True)
-        assert_no_secret_material(wallet_files(wallet_path.parent), snapshot["secrets"])
-        mismatch.walletpassphrase("mismatch-pass", 60)
-        assert_equal(mismatch.getaddressinfo(address)["ismine"], True)
-        self.log.info("PASS mismatched keyid plaintext row is removed and stays removed")
+        for name, address, secrets, wallet_path in prepared:
+            node.loadwallet(name)
+            wallet = node.get_wallet_rpc(name)
+            assert_equal(wallet.getaddressinfo(address)["ismine"], True)
+            assert wallet.getbalance() > 0
+            assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
+            wallet.walletpassphrase(f"{name}-pass", 60)
+            assert_equal(wallet.getaddressinfo(address)["ismine"], True)
+            assert b"\x05dilsk" not in wallet_path.read_bytes()
+        self.log.info("PASS plaintext aliases stay gone after restart")
 
     def check_wal_scrub(self, node):
         node.createwallet("walprobe")
@@ -463,7 +485,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
         self.log.info("PASS live database, WAL, and backup contain no plaintext Dilithium key material")
 
-    def flip_dilithium_ids(self, path):
+    def alias_rows(self, path, salt):
         rows = read_main(path)
         secrets = []
         flipped = []
@@ -474,7 +496,9 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
             keyid = key[off:off + 20]
             assert len(keyid) == 20
             new_id = bytearray(keyid)
-            new_id[0] ^= 0xFF
+            new_id[0] ^= salt
+            new_id[1] ^= 0x5A + salt
+            assert bytes(new_id) != keyid
             new_key = key[:off] + bytes(new_id)
             new_value = value
             if typ == b"dilsk":

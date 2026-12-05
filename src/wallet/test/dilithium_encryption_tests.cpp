@@ -469,6 +469,177 @@ BOOST_AUTO_TEST_CASE(mismatched_keyid_plaintext_record_is_deleted)
     memory_cleanse(recovered.data(), recovered.size());
 }
 
+SerializeData SecretRecord(const SerializeData& original_value, const CKeyID& record_id, const std::vector<unsigned char>& priv)
+{
+    DataStream in{std::span<const std::byte>{original_value.data(), original_value.size()}};
+    std::pair<std::vector<unsigned char>, uint256> stored;
+    in >> stored;
+    stored.first = priv;
+    std::vector<unsigned char> material(record_id.begin(), record_id.end());
+    material.insert(material.end(), priv.begin(), priv.end());
+    stored.second = Hash(material);
+    DataStream out;
+    out << stored;
+    return SerializeData{out.begin(), out.end()};
+}
+
+CKeyID AliasId(const CKeyID& keyid, unsigned char salt)
+{
+    CKeyID alias = keyid;
+    alias.begin()[0] ^= salt;
+    alias.begin()[1] ^= static_cast<unsigned char>(0x5a + salt);
+    return alias;
+}
+
+BOOST_AUTO_TEST_CASE(several_plaintext_keyids_of_one_key_are_deleted_together)
+{
+    for (const int alias_count : {2, 5}) {
+        CWallet wallet(nullptr, "", MakeMockDB());
+        {
+            LOCK(wallet.cs_wallet);
+            wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        }
+        const CTxDestination dest{*Assert(wallet.GetNewDestination(OutputType::DILITHIUM_LEGACY, "aliases"))};
+        const std::string address_before{EncodeDestination(dest)};
+        const CKeyID keyid{KeyIdFromDestination(dest)};
+        DescriptorScriptPubKeyMan& manager{DilithiumManager(wallet)};
+        std::vector<unsigned char> priv;
+        std::vector<unsigned char> pub;
+        BOOST_REQUIRE(manager.GetDilithiumKeys(keyid, priv, pub));
+
+        auto& records = MockDB(wallet).m_records;
+        const SerializeData stored_key{RecordKey(DBKeys::DILITHIUM_KEY, keyid)};
+        const auto it = records.find(stored_key);
+        BOOST_REQUIRE(it != records.end());
+        const SerializeData original = it->second;
+        records.erase(it);
+
+        std::vector<SerializeData> alias_keys;
+        for (int i = 0; i < alias_count; ++i) {
+            const CKeyID alias{AliasId(keyid, static_cast<unsigned char>(i + 1))};
+            BOOST_REQUIRE(alias != keyid);
+            const SerializeData alias_key{RecordKey(DBKeys::DILITHIUM_KEY, alias)};
+            records.emplace(alias_key, SecretRecord(original, alias, priv));
+            BOOST_REQUIRE(manager.LoadDilithiumKeyFromDB(alias, priv, pub));
+            alias_keys.push_back(alias_key);
+        }
+
+        wallet.mapMasterKeys[1] = CMasterKey{};
+        wallet.nMasterKeyMaxID = 1;
+        const CKeyingMaterial master{Master(0x63)};
+        BOOST_REQUIRE(DilithiumEncryptionTest::Unlock(wallet, master));
+        BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::OK);
+        for (const SerializeData& alias_key : alias_keys) {
+            BOOST_CHECK(records.count(alias_key) == 0);
+        }
+        BOOST_CHECK(!RecordsContainText(records, "dilsk"));
+        BOOST_CHECK(!RecordsContain(records, priv));
+        BOOST_CHECK_EQUAL(EncodeDestination(dest), address_before);
+        BOOST_CHECK(manager.HaveDilithiumKey(keyid));
+        std::vector<unsigned char> recovered;
+        std::vector<unsigned char> recovered_pub;
+        BOOST_REQUIRE(manager.GetDilithiumKeys(keyid, recovered, recovered_pub));
+        BOOST_CHECK(recovered == priv);
+        BOOST_CHECK(wallet.Lock());
+        BOOST_REQUIRE(DilithiumEncryptionTest::Unlock(wallet, master));
+        BOOST_CHECK(!RecordsContainText(records, "dilsk"));
+        BOOST_CHECK_EQUAL(EncodeDestination(dest), address_before);
+        memory_cleanse(priv.data(), priv.size());
+        memory_cleanse(recovered.data(), recovered.size());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(conflicting_plaintext_aliases_are_kept)
+{
+    CWallet wallet(nullptr, "", MakeMockDB());
+    {
+        LOCK(wallet.cs_wallet);
+        wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+    }
+    const CTxDestination dest{*Assert(wallet.GetNewDestination(OutputType::DILITHIUM_LEGACY, "conflict"))};
+    const std::string address_before{EncodeDestination(dest)};
+    const CKeyID keyid{KeyIdFromDestination(dest)};
+    DescriptorScriptPubKeyMan& manager{DilithiumManager(wallet)};
+    std::vector<unsigned char> priv;
+    std::vector<unsigned char> pub;
+    BOOST_REQUIRE(manager.GetDilithiumKeys(keyid, priv, pub));
+
+    auto& records = MockDB(wallet).m_records;
+    const auto it = records.find(RecordKey(DBKeys::DILITHIUM_KEY, keyid));
+    BOOST_REQUIRE(it != records.end());
+    const SerializeData original = it->second;
+    records.erase(it);
+
+    const CKeyID first{AliasId(keyid, 1)};
+    const CKeyID second{AliasId(keyid, 2)};
+    std::vector<unsigned char> other = priv;
+    other[80] ^= 0x5a;
+    records.emplace(RecordKey(DBKeys::DILITHIUM_KEY, first), SecretRecord(original, first, priv));
+    records.emplace(RecordKey(DBKeys::DILITHIUM_KEY, second), SecretRecord(original, second, other));
+    BOOST_REQUIRE(manager.LoadDilithiumKeyFromDB(first, priv, pub));
+    BOOST_REQUIRE(manager.LoadDilithiumKeyFromDB(second, other, pub));
+
+    wallet.mapMasterKeys[1] = CMasterKey{};
+    wallet.nMasterKeyMaxID = 1;
+    BOOST_CHECK(!DilithiumEncryptionTest::Unlock(wallet, Master(0x64)));
+    BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::MIGRATION_FAILED);
+    BOOST_CHECK(wallet.IsLocked());
+    BOOST_CHECK(records.count(RecordKey(DBKeys::DILITHIUM_KEY, first)) == 1);
+    BOOST_CHECK(records.count(RecordKey(DBKeys::DILITHIUM_KEY, second)) == 1);
+    BOOST_CHECK(!RecordsContainText(records, "dilithiumckey"));
+    BOOST_CHECK_EQUAL(EncodeDestination(dest), address_before);
+    BOOST_CHECK(manager.HaveDilithiumKey(keyid));
+    BOOST_CHECK(!DilithiumEncryptionTest::Unlock(wallet, Master(0x64)));
+    BOOST_CHECK(records.count(RecordKey(DBKeys::DILITHIUM_KEY, first)) == 1);
+    BOOST_CHECK(records.count(RecordKey(DBKeys::DILITHIUM_KEY, second)) == 1);
+    memory_cleanse(priv.data(), priv.size());
+    memory_cleanse(other.data(), other.size());
+}
+
+BOOST_AUTO_TEST_CASE(passphrase_change_does_not_reuse_migration_status)
+{
+    CWallet wallet(nullptr, "", MakeMockDB());
+    {
+        LOCK(wallet.cs_wallet);
+        wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+    }
+    BOOST_REQUIRE(wallet.GetNewDestination(OutputType::DILITHIUM_LEGACY, ""));
+    CMasterKey stored;
+    stored.vchSalt.assign(WALLET_CRYPTO_SALT_SIZE, 0x11);
+    stored.nDeriveIterations = 1;
+    stored.nDerivationMethod = 0;
+    CCrypter crypter;
+    const SecureString correct{"correct-pass"};
+    const CKeyingMaterial master{Master(0x65)};
+    BOOST_REQUIRE(crypter.SetKeyFromPassphrase(correct, stored.vchSalt, stored.nDeriveIterations, stored.nDerivationMethod));
+    BOOST_REQUIRE(crypter.Encrypt(master, stored.vchCryptedKey));
+    wallet.mapMasterKeys[1] = stored;
+    wallet.nMasterKeyMaxID = 1;
+
+    MockDB(wallet).m_rewrite_pass = false;
+    BOOST_CHECK(!wallet.Unlock(correct));
+    BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::MIGRATION_FAILED);
+    BOOST_CHECK(wallet.IsLocked());
+
+    BOOST_CHECK(!wallet.ChangeWalletPassphrase(SecureString("wrong-pass"), SecureString("next-pass")));
+    BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::BAD_PASSPHRASE);
+
+    BOOST_CHECK(!wallet.ChangeWalletPassphrase(correct, SecureString("next-pass")));
+    BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::MIGRATION_FAILED);
+    BOOST_CHECK(wallet.IsLocked());
+
+    MockDB(wallet).m_rewrite_pass = true;
+    BOOST_REQUIRE(wallet.Unlock(correct));
+    BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::OK);
+
+    const SecureString rotated{"rotated-pass"};
+    BOOST_REQUIRE(wallet.ChangeWalletPassphrase(correct, rotated));
+    BOOST_CHECK(!wallet.Unlock(correct));
+    BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::BAD_PASSPHRASE);
+    BOOST_REQUIRE(wallet.Unlock(rotated));
+    BOOST_CHECK(wallet.GetUnlockStatus() == WalletUnlockStatus::OK);
+}
+
 BOOST_AUTO_TEST_CASE(scrub_failure_is_not_success_and_retries)
 {
     CWallet wallet(nullptr, "", MakeMockDB());

@@ -7,6 +7,8 @@
 
 #include <wallet/walletdb.h>
 
+#include <algorithm>
+
 #include <common/system.h>
 #include <crypto/dilithium.h>
 #include <crypto/dilithium_key.h>
@@ -194,34 +196,44 @@ bool WalletBatch::WriteDilithiumKeyByID(const CKeyID& keyID, const std::vector<u
     return WriteIC(key, std::make_pair(vchPrivKey, Hash(vchKey)), false);
 }
 
-bool WalletBatch::WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta, const CKeyID& plaintext_record_id)
+bool WalletBatch::WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta, const CKeyID& plaintext_record_id, std::span<const CKeyID> alias_ids)
 {
-    const CKeyID record_id = plaintext_record_id.IsNull() ? keyID : plaintext_record_id;
+    std::vector<CKeyID> record_ids;
+    const auto add_id = [&](const CKeyID& id) {
+        if (id.IsNull()) return;
+        if (std::find(record_ids.begin(), record_ids.end(), id) == record_ids.end()) {
+            record_ids.push_back(id);
+        }
+    };
+    add_id(plaintext_record_id);
+    for (const CKeyID& id : alias_ids) add_id(id);
+    add_id(keyID);
+
     const auto key = std::make_pair(DBKeys::DILITHIUM_CRYPTED_KEY, keyID);
 
     // A different ciphertext already stored under the computed id is a
-    // conflict. Leave the original plaintext row in place.
+    // conflict. Leave every original plaintext row in place.
     std::pair<std::vector<unsigned char>, uint256> existing_crypted;
     const bool have_crypted = m_batch->Read(key, existing_crypted);
     if (have_crypted && existing_crypted.first != vchCryptedSecret) {
         return false;
     }
 
-    if (record_id != keyID) {
+    std::vector<unsigned char> new_pub;
+    const bool have_new_pub = m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, keyID), new_pub);
+    for (const CKeyID& record_id : record_ids) {
+        if (record_id == keyID) continue;
         std::vector<unsigned char> old_pub;
-        std::vector<unsigned char> new_pub;
-        const bool have_old_pub = m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, record_id), old_pub);
-        const bool have_new_pub = m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, keyID), new_pub);
-        if (have_old_pub && (!have_new_pub || old_pub != new_pub)) {
-            return false;
-        }
+        if (!m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, record_id), old_pub)) continue;
+        if (!have_new_pub || old_pub != new_pub) return false;
     }
 
     CKeyMetadata existing_meta;
     if (!m_batch->Read(std::make_pair(DBKeys::DILITHIUM_KEYMETA, keyID), existing_meta)) {
         CKeyMetadata source = keyMeta;
-        if (record_id != keyID) {
-            m_batch->Read(std::make_pair(DBKeys::DILITHIUM_KEYMETA, record_id), source);
+        for (const CKeyID& record_id : record_ids) {
+            if (record_id == keyID) continue;
+            if (m_batch->Read(std::make_pair(DBKeys::DILITHIUM_KEYMETA, record_id), source)) break;
         }
         if (!WriteIC(std::make_pair(DBKeys::DILITHIUM_KEYMETA, keyID), source, false)) {
             return false;
@@ -235,20 +247,16 @@ bool WalletBatch::WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::v
         }
     }
 
-    // Delete the plaintext row that was actually stored, then the computed id
-    // in case both rows exist. A missing row still counts as deleted.
-    if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_KEY, record_id))) {
-        return false;
-    }
-    if (record_id != keyID) {
-        if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_KEY, keyID))) {
+    // Delete every plaintext row for this key after the encrypted record exists.
+    // A missing row still counts as deleted. A later failure aborts the transaction.
+    for (const CKeyID& record_id : record_ids) {
+        if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_KEY, record_id))) {
             return false;
         }
+        if (record_id == keyID) continue;
         std::vector<unsigned char> old_pub;
-        std::vector<unsigned char> new_pub;
         if (m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, record_id), old_pub) &&
-            m_batch->Read(std::make_pair(DBKeys::DILITHIUM_PUBKEY, keyID), new_pub) &&
-            old_pub == new_pub) {
+            have_new_pub && old_pub == new_pub) {
             if (!EraseIC(std::make_pair(DBKeys::DILITHIUM_PUBKEY, record_id))) {
                 return false;
             }

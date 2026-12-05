@@ -2542,15 +2542,27 @@ bool DescriptorScriptPubKeyMan::LoadDilithiumKey(const CKeyID& keyid, const std:
     // Use the computed keyid from the pubkey (this is the correct one)
     // Store the key with the correct keyid derived from the Dilithium pubkey
     CKeyID actual_keyid = computed_keyid;
+    const auto existing = m_map_dilithium_keys.find(actual_keyid);
+    const auto existing_pub = m_map_dilithium_pubkeys.find(actual_keyid);
+    if (existing != m_map_dilithium_keys.end()) {
+        const bool same_secret = existing->second == vchPrivKey;
+        const bool same_pub = existing_pub != m_map_dilithium_pubkeys.end() && existing_pub->second == vchPubKey;
+        if (!same_secret || !same_pub) {
+            // Keep the first key and every database id. Migration must fail
+            // before it deletes any of these rows.
+            m_dilithium_plaintext_conflict = true;
+            LogPrintf("ERROR: conflicting Dilithium plaintext records for %s. Stored id %s does not match the key already loaded. Records will be kept.\n",
+                HexStr(actual_keyid), HexStr(keyid));
+        }
+    } else {
+        m_map_dilithium_keys[actual_keyid] = vchPrivKey;
+        m_map_dilithium_pubkeys[actual_keyid] = vchPubKey;
+    }
     if (actual_keyid != keyid) {
         LogPrintf("WARNING: Dilithium keyid mismatch in LoadDilithiumKey. Passed keyid=%s, computed from pubkey=%s. Using computed keyid and remembering the stored record id.\n",
             HexStr(keyid), HexStr(actual_keyid));
-        m_dilithium_db_keyid[actual_keyid] = keyid;
+        m_dilithium_record_ids[actual_keyid].insert(keyid);
     }
-
-    // Store the key in memory with the correct keyid
-    m_map_dilithium_keys[actual_keyid] = vchPrivKey;
-    m_map_dilithium_pubkeys[actual_keyid] = vchPubKey;
     return true;
 }
 
@@ -2574,7 +2586,7 @@ bool DescriptorScriptPubKeyMan::LoadCryptedDilithiumKey(const CKeyID& keyid, con
     if (stored_id != keyid) {
         LogPrintf("WARNING: encrypted Dilithium keyid mismatch. DB keyid=%s, computed=%s. Using computed keyid.\n",
                   HexStr(keyid), HexStr(computed));
-        m_dilithium_db_keyid[stored_id] = keyid;
+        m_dilithium_record_ids[stored_id].insert(keyid);
     }
     if (vchCryptedSecret.empty()) {
         LogPrintf("ERROR: empty encrypted Dilithium secret for %s\n", HexStr(stored_id));
@@ -2600,9 +2612,10 @@ void DescriptorScriptPubKeyMan::WipePlaintextDilithiumKeys()
         }
     }
     for (const auto& entry : m_map_dilithium_keys) {
-        m_dilithium_db_keyid.erase(entry.first);
+        m_dilithium_record_ids.erase(entry.first);
     }
     m_map_dilithium_keys.clear();
+    m_dilithium_plaintext_conflict = false;
 }
 
 bool DescriptorScriptPubKeyMan::DecryptStoredDilithiumSecret(const CKeyingMaterial& master_key, const std::vector<unsigned char>& crypted, const std::vector<unsigned char>& pubkey, const CKeyID& keyid, std::vector<unsigned char>& secret) const
@@ -2611,29 +2624,39 @@ bool DescriptorScriptPubKeyMan::DecryptStoredDilithiumSecret(const CKeyingMateri
     if (DecryptDilithiumSecret(master_key, crypted, pubkey, keyid, secret)) {
         return true;
     }
-    const auto db_id = m_dilithium_db_keyid.find(keyid);
-    if (db_id == m_dilithium_db_keyid.end() || db_id->second == keyid) {
+    const auto db_ids = m_dilithium_record_ids.find(keyid);
+    if (db_ids == m_dilithium_record_ids.end()) {
         return false;
     }
-    if (!secret.empty()) {
-        memory_cleanse(secret.data(), secret.size());
-        secret.clear();
-    }
-    // Ciphertext written by a build that used the stored key id as the IV
+    // Ciphertext written by a build that used a stored key id as the IV
     // still has to decrypt. New ciphertext uses the public-key hash IV.
-    return DecryptDilithiumSecret(master_key, crypted, pubkey, db_id->second, secret);
+    for (const CKeyID& stored_id : db_ids->second) {
+        if (stored_id == keyid) continue;
+        if (!secret.empty()) {
+            memory_cleanse(secret.data(), secret.size());
+            secret.clear();
+        }
+        if (DecryptDilithiumSecret(master_key, crypted, pubkey, stored_id, secret)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMaterial& master_key, WalletBatch& batch, bool wipe_plaintext)
 {
     AssertLockHeld(cs_desc_man);
+    if (m_dilithium_plaintext_conflict) {
+        WalletLogPrintf("ERROR: Dilithium plaintext records conflict; encryption aborted and every plaintext row is retained\n");
+        return false;
+    }
     if (m_map_dilithium_keys.empty()) {
         return true;
     }
 
     struct StagedKey {
         CKeyID id;
-        CKeyID record_id;
+        std::vector<CKeyID> record_ids;
         std::vector<unsigned char> pubkey;
         std::vector<unsigned char> crypted;
     };
@@ -2664,12 +2687,12 @@ bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMater
             return false;
         }
         memory_cleanse(roundtrip.data(), roundtrip.size());
-        CKeyID record_id = keyid;
-        const auto db_id = m_dilithium_db_keyid.find(keyid);
-        if (db_id != m_dilithium_db_keyid.end()) {
-            record_id = db_id->second;
+        std::vector<CKeyID> record_ids;
+        const auto db_ids = m_dilithium_record_ids.find(keyid);
+        if (db_ids != m_dilithium_record_ids.end()) {
+            record_ids.assign(db_ids->second.begin(), db_ids->second.end());
         }
-        staged.push_back(StagedKey{keyid, record_id, pubkey, std::move(crypted)});
+        staged.push_back(StagedKey{keyid, std::move(record_ids), pubkey, std::move(crypted)});
     }
 
     // Database writes happen before any plaintext is removed from memory.
@@ -2678,7 +2701,8 @@ bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMater
             return false;
         }
         CKeyMetadata meta(GetTime());
-        if (!batch.WriteCryptedDilithiumKeyByID(item.id, item.crypted, meta, item.record_id)) {
+        const CKeyID primary = item.record_ids.empty() ? CKeyID{} : item.record_ids.front();
+        if (!batch.WriteCryptedDilithiumKeyByID(item.id, item.crypted, meta, primary, item.record_ids)) {
             return false;
         }
     }

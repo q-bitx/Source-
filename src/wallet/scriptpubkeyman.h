@@ -26,6 +26,7 @@
 
 #include <functional>
 #include <optional>
+#include <set>
 #include <unordered_map>
 
 enum class OutputType;
@@ -612,9 +613,11 @@ private:
     // kept here so SignTransaction can build a FlatSigningProvider.
     DilithiumKeyMap m_map_dilithium_pubkeys GUARDED_BY(cs_desc_man);
     CryptedDilithiumKeyMap m_map_crypted_dilithium_keys GUARDED_BY(cs_desc_man);
-    // Computed Hash160(pubkey) -> the key id actually stored in the database,
-    // when those two ids differ. Migration deletes the stored row.
-    std::map<CKeyID, CKeyID> m_dilithium_db_keyid GUARDED_BY(cs_desc_man);
+    // Computed Hash160(pubkey) -> every database id that stored this key.
+    // One public key can have several plaintext dilsk rows. Migration deletes
+    // all of them, or none of them when the key material conflicts.
+    std::map<CKeyID, std::set<CKeyID>> m_dilithium_record_ids GUARDED_BY(cs_desc_man);
+    bool m_dilithium_plaintext_conflict GUARDED_BY(cs_desc_man){false};
 
     //! keeps track of whether Unlock has run a thorough check before
     bool m_decryption_thoroughly_checked = false;

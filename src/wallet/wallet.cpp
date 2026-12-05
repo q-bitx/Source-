@@ -627,6 +627,8 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
 
 bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase)
 {
+    // This call's result must not reuse a migration failure from an earlier RPC.
+    m_unlock_status = WalletUnlockStatus::BAD_PASSPHRASE;
     bool fWasLocked = IsLocked();
 
     {
