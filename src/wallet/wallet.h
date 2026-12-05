@@ -312,6 +312,8 @@ class CWallet final : public WalletStorage, public interfaces::Chain::Notificati
 private:
     CKeyingMaterial vMasterKey GUARDED_BY(cs_wallet);
     bool Unlock(const CKeyingMaterial& vMasterKeyIn);
+    bool MigratePlaintextDilithiumKeys() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    friend class DilithiumEncryptionTest;
 
     std::vector<uint8_t> pq_private_key;
     bool LoadPQPrivateKey(PQPrivateKey& key_out) const;

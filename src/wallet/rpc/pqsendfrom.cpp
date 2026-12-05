@@ -174,6 +174,7 @@ RPCHelpMan pqsendfrom()
         }
 
         LOCK(wallet->cs_wallet);
+        EnsureWalletIsUnlocked(*wallet);
 
         // Parse from_address
         std::string fromAddress = request.params[0].get_str();
@@ -213,8 +214,8 @@ RPCHelpMan pqsendfrom()
             }
         }
 
-        // Legacy wallet fallback: keys stored in map_dilithium_priv / map_dilithium_pub
-        if (!foundKey && wallet->map_dilithium_priv.count(keyid) > 0) {
+        // Legacy wallet fallback. Never read plaintext secrets while locked.
+        if (!foundKey && !wallet->IsLocked() && wallet->map_dilithium_priv.count(keyid) > 0) {
             privkeyBytes = wallet->map_dilithium_priv[keyid];
             if (wallet->map_dilithium_pub.count(keyid) > 0) {
                 pubkeyBytes = wallet->map_dilithium_pub[keyid];

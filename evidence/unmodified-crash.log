@@ -1,0 +1,16 @@
+=== createwallet ===
+{
+  "name": "enc"
+}
+createwallet_exit=0
+=== walletpassphrase ===
+unlock_exit=0
+=== getnewaddress (expected to abort the node) ===
+error: timeout on transient error: Could not connect to the server 127.0.0.1:19443 (error code 1 - "EOF reached")
+
+Make sure the bitcoind server is running and that you are connecting to the correct RPC port.
+Use "bitcoin-cli -help" for more info.
+/home/sus/pesok/qbitx-v0.4.1-hotfix/evidence/reproduce-unmodified-crash.sh: line 53: 503439 Aborted                 (core dumped) "$BIN/qbitx" -regtest -datadir="$DATADIR" -rpcport=19443 -port=19444 -listen=0 -fallbackfee=0.01 > "$ROOT/unmodified-qbitx.stdout" 2>&1
+getnewaddress_exit=1
+PROCESS_STILL_ALIVE=0
+node_wait_exit=134

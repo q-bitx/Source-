@@ -89,7 +89,7 @@ bool LookupLegacyKey(CWallet& wallet, const CKeyID& keyid, std::vector<unsigned 
             return !priv.empty() && pub.size() == DILITHIUM_PUBLICKEYBYTES;
         }
     }
-    if (wallet.map_dilithium_priv.count(keyid) > 0 && wallet.map_dilithium_pub.count(keyid) > 0) {
+    if (!wallet.IsLocked() && wallet.map_dilithium_priv.count(keyid) > 0 && wallet.map_dilithium_pub.count(keyid) > 0) {
         priv = wallet.map_dilithium_priv[keyid];
         pub = wallet.map_dilithium_pub[keyid];
         return pub.size() == DILITHIUM_PUBLICKEYBYTES;

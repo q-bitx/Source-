@@ -54,6 +54,8 @@ RPCHelpMan getnewaddress()
 
     LOCK(pwallet->cs_wallet);
 
+    EnsureWalletIsUnlocked(*pwallet);
+
     if (!pwallet->CanGetAddresses()) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
     }
@@ -122,6 +124,8 @@ RPCHelpMan getrawchangeaddress()
     if (!pwallet) return UniValue::VNULL;
 
     LOCK(pwallet->cs_wallet);
+
+    EnsureWalletIsUnlocked(*pwallet);
 
     if (!pwallet->CanGetAddresses(true)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");

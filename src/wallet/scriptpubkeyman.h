@@ -668,6 +668,12 @@ public:
 
     bool CheckDecryptionKey(const CKeyingMaterial& master_key) override;
     bool Encrypt(const CKeyingMaterial& master_key, WalletBatch* batch) override;
+    bool HasPlaintextDilithiumKeys() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    void WipePlaintextDilithiumKeys() EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    /** Encrypt plaintext Dilithium secrets already stored in this manager.
+     *  On write failure the in-memory plaintext map is left unchanged.
+     *  wipe_plaintext is applied only after every database write succeeds. */
+    bool EncryptPlaintextDilithiumKeys(const CKeyingMaterial& master_key, WalletBatch& batch, bool wipe_plaintext) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 
     util::Result<CTxDestination> GetReservedDestination(const OutputType type, bool internal, int64_t& index, CKeyPool& keypool) override;
     void ReturnDestination(int64_t index, bool internal, const CTxDestination& addr) override;
