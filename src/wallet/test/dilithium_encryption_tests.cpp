@@ -891,8 +891,12 @@ BOOST_AUTO_TEST_CASE(rewrite_closes_database_when_exclusive_lock_cannot_be_resto
         BOOST_CHECK(db.other_blocked_during_failure);
         BOOST_CHECK(db.exclusive_failures >= 2);
         BOOST_CHECK(db.m_db == nullptr);
+        BOOST_CHECK(!db.IsOpen());
         BOOST_CHECK(!db.HoldsExclusiveLock());
-        BOOST_CHECK_THROW(db.MakeBatch(), std::runtime_error);
+        const auto batch = db.MakeBatch();
+        BOOST_CHECK(batch);
+        BOOST_CHECK(!batch->TxnBegin());
+        BOOST_CHECK(!db.Backup(PathToString(dir / "backup.dat")));
         BOOST_CHECK_EQUAL(OtherImmediate(file), SQLITE_OK);
     }
     fs::remove_all(dir);

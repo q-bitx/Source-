@@ -212,7 +212,10 @@ void SQLiteDatabase::Cleanup() noexcept
 
 bool SQLiteDatabase::Verify(bilingual_str& error)
 {
-    assert(m_db);
+    if (!m_db) {
+        error = Untranslated("SQLiteDatabase: database connection is closed");
+        return false;
+    }
 
     // Check the application ID matches our network magic
     auto read_result = ReadPragmaInteger(m_db, "application_id", "the application id", error);
@@ -290,6 +293,9 @@ bool SQLiteDatabase::Verify(bilingual_str& error)
 
 void SQLiteDatabase::Open()
 {
+    if (m_abandoned) {
+        throw std::runtime_error("SQLiteDatabase: database connection is closed");
+    }
     int flags = SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     if (m_mock) {
         flags |= SQLITE_OPEN_MEMORY; // In memory database for mock db
@@ -473,7 +479,8 @@ bool SQLiteDatabase::HoldsExclusiveLock() const
 
 void SQLiteDatabase::AbandonConnection(const char* reason)
 {
-    LogPrintf("ERROR: closing wallet database %s because its exclusive lock could not be restored (%s). Reload the wallet before using it again.\n", m_file_path, reason);
+    LogPrintf("ERROR: closing wallet database %s because its exclusive lock could not be restored (%s). The wallet will be unloaded.\n", m_file_path, reason);
+    m_abandoned = true;
     if (!m_db) return;
     if (sqlite3_get_autocommit(m_db) == 0) {
         sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -590,6 +597,10 @@ bool SQLiteDatabase::Rewrite(const char* skip)
 
 bool SQLiteDatabase::Backup(const std::string& dest) const
 {
+    if (!m_db) {
+        LogPrintf("ERROR: wallet backup skipped because the database connection is closed\n");
+        return false;
+    }
     sqlite3* db_copy;
     int res = sqlite3_open(dest.c_str(), &db_copy);
     if (res != SQLITE_OK) {
@@ -648,6 +659,7 @@ bool SQLiteDatabase::HasActiveTxn()
 
 int SQliteExecHandler::Exec(SQLiteDatabase& database, const std::string& statement)
 {
+    if (!database.m_db) return SQLITE_MISUSE;
     return sqlite3_exec(database.m_db, statement.data(), nullptr, nullptr, nullptr);
 }
 
@@ -660,10 +672,7 @@ std::unique_ptr<DatabaseBatch> SQLiteDatabase::MakeBatch(bool flush_on_close)
 SQLiteBatch::SQLiteBatch(SQLiteDatabase& database)
     : m_database(database)
 {
-    if (!m_database.m_db) {
-        throw std::runtime_error("SQLiteDatabase: database connection is closed");
-    }
-
+    if (!m_database.m_db) return;
     SetupSQLStatements();
 }
 
@@ -695,7 +704,7 @@ void SQLiteBatch::Close()
 
     for (const auto& [stmt_prepared, stmt_description] : statements) {
         int res = sqlite3_finalize(*stmt_prepared);
-        if (res != SQLITE_OK) {
+        if (res != SQLITE_OK && m_database.m_db) {
             int xrc = sqlite3_extended_errcode(m_database.m_db);
             const char* sql = stmt_description;
             LogPrintf("[wallet-sqlite] rc=%d xrc=%d msg=%s sql=sqlite3_finalize(%s)\n", res, xrc, sqlite3_errmsg(m_database.m_db), sql);

@@ -178,6 +178,9 @@ public:
 
     /** Make a DatabaseBatch connected to this database */
     virtual std::unique_ptr<DatabaseBatch> MakeBatch(bool flush_on_close = true) = 0;
+
+    /** False after the connection has been irreversibly closed. */
+    virtual bool IsOpen() const { return true; }
 };
 
 enum class DatabaseFormat {

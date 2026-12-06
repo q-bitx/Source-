@@ -411,6 +411,14 @@ private:
     /** Interface for accessing chain state. */
     interfaces::Chain* m_chain;
 
+    /** Set by Create before the wallet can be loaded. Null in unit tests. */
+    WalletContext* m_context{nullptr};
+    std::atomic<bool> m_unload_scheduled{false};
+
+    /** Schedule the normal RemoveWallet path when the database connection is gone. */
+    void UnloadIfDatabaseClosed();
+    bool RewriteWalletDatabase();
+
     /** Wallet name: relative directory name or "" for default wallet. */
     std::string m_name;
 

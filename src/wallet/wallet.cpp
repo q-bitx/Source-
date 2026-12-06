@@ -67,6 +67,7 @@
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/context.h>
+#include <scheduler.h>
 #include <wallet/crypter.h>
 #include <wallet/db.h>
 //#include <wallet/external_signer_scriptpubkeyman.h>
@@ -978,7 +979,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
         // Need to completely rewrite the wallet file; if we don't, bdb might keep
         // bits of the unencrypted private key in slack space in the database file.
-        const bool rewrite_ok = GetDatabase().Rewrite();
+        const bool rewrite_ok = RewriteWalletDatabase();
 
         // BDB seems to have a bad habit of writing old data into
         // slack space in .dat files; that is bad if the old data is
@@ -1527,6 +1528,9 @@ void CWallet::RecursiveUpdateTxState(WalletBatch* batch, const uint256& tx_hash,
 
 void CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& state, bool update_tx, bool rescanning_old_block)
 {
+    // A closed database means RemoveWallet is pending. The chain state is
+    // rescanned from the stored best block when the wallet is loaded again.
+    if (!GetDatabase().IsOpen()) return;
     if (!AddToWalletIfInvolvingMe(ptx, state, update_tx, rescanning_old_block))
         return; // Not one of ours
 
@@ -2683,7 +2687,7 @@ DBErrors CWallet::LoadWallet()
     DBErrors nLoadWalletRet = WalletBatch(GetDatabase()).LoadWallet(this);
     if (nLoadWalletRet == DBErrors::NEED_REWRITE)
     {
-        if (GetDatabase().Rewrite("\x04pool"))
+        if (RewriteWalletDatabase())
         {
             for (const auto& spk_man_pair : m_spk_managers) {
                 spk_man_pair.second->RewriteDB();
@@ -2696,6 +2700,11 @@ DBErrors CWallet::LoadWallet()
         if (!FinishDilithiumDatabaseScrub()) {
             WalletLogPrintf("ERROR: Dilithium database cleanup is still incomplete. walletpassphrase will retry it and will not report success until the database file is rewritten.\n");
         }
+    }
+
+    if (!GetDatabase().IsOpen()) {
+        WalletLogPrintf("ERROR: wallet database connection closed during load\n");
+        return DBErrors::LOAD_FAIL;
     }
 
     if (m_spk_managers.empty()) {
@@ -3471,6 +3480,7 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
     // TODO: Can't use std::make_shared because we need a custom deleter but
     // should be possible to use std::allocate_shared.
     std::shared_ptr<CWallet> walletInstance(new CWallet(chain, name, std::move(database)), FlushAndDeleteWallet);
+    walletInstance->m_context = &context;
     walletInstance->m_keypool_size = std::max(args.GetIntArg("-keypool", DEFAULT_KEYPOOL_SIZE), int64_t{1});
     walletInstance->m_notify_tx_changed_script = args.GetArg("-walletnotify", "");
 
@@ -3940,6 +3950,29 @@ void CWallet::postInitProcess()
     WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
 }
 
+void CWallet::UnloadIfDatabaseClosed()
+{
+    if (GetDatabase().IsOpen()) return;
+    if (m_unload_scheduled.exchange(true)) return;
+    WalletLogPrintf("ERROR: database connection is closed; unloading wallet\n");
+    if (!m_context || !m_context->scheduler) return;
+    WalletContext* context = m_context;
+    const std::string name = GetName();
+    context->scheduler->scheduleFromNow([context, name] {
+        std::shared_ptr<CWallet> wallet = GetWallet(*context, name);
+        if (!wallet) return;
+        std::vector<bilingual_str> warnings;
+        RemoveWallet(*context, wallet, /*load_on_start=*/std::nullopt, warnings);
+    }, std::chrono::milliseconds{0});
+}
+
+bool CWallet::RewriteWalletDatabase()
+{
+    const bool ok = GetDatabase().Rewrite();
+    UnloadIfDatabaseClosed();
+    return ok;
+}
+
 bool CWallet::BackupWallet(const std::string& strDest) const
 {
   //  if (m_chain) {
@@ -4039,7 +4072,7 @@ bool CWallet::FinishDilithiumDatabaseScrub()
     // Rewrites the database through SQLite. The connection stays in exclusive
     // locking mode, and SQLite truncates its own rollback journal.
     // This does not erase SSD blocks, older backups, or external snapshots.
-    if (!GetDatabase().Rewrite()) {
+    if (!RewriteWalletDatabase()) {
         WalletLogPrintf("ERROR: Dilithium database cleanup failed\n");
         return false;
     }
