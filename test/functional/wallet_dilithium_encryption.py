@@ -61,6 +61,23 @@ def assert_no_unlinked_sqlite_files(node):
             raise AssertionError("SQLite journal was unlinked while the connection is open: " + target)
 
 
+def assert_loaded_wallet_is_exclusive(database):
+    # A loaded wallet keeps SQLite's exclusive lock. Another connection must
+    # not be able to start a write transaction. The locking_mode value is not
+    # consulted: it can read EXCLUSIVE while the file lock is absent.
+    uri = database.resolve().as_uri() + "?mode=rw"
+    con = sqlite3.connect(uri, uri=True, timeout=0)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        if "locked" not in str(exc).lower():
+            raise
+    else:
+        raise AssertionError("another connection acquired the loaded wallet database: " + str(database))
+    finally:
+        con.close()
+
+
 def wallet_files(directory):
     directory = Path(directory)
     names = ("wallet.dat", "wallet.dat-journal", "wallet.dat-wal")
@@ -207,6 +224,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         # 10. encryptwallet of an existing wallet with Dilithium keys.
         liz.encryptwallet(PASSPHRASE)
         assert_no_unlinked_sqlite_files(node)
+        assert_loaded_wallet_is_exclusive(Path(node.wallets_path) / "liz" / "wallet.dat")
         assert_equal(liz.getwalletinfo()["unlocked_until"], 0)
         self.log.info("PASS 10 encryptwallet")
 
@@ -425,6 +443,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
             wallet = node.get_wallet_rpc(name)
             wallet.encryptwallet(f"{name}-pass")
             assert_no_unlinked_sqlite_files(node)
+            assert_loaded_wallet_is_exclusive(wallet_path)
             wallet.unloadwallet()
             self.insert_rows(wallet_path, {"rows": aliases})
             node.loadwallet(name)
@@ -488,6 +507,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         probe = node.get_wallet_rpc("walprobe")
         probe.encryptwallet("wal-pass")
         assert_no_unlinked_sqlite_files(node)
+        assert_loaded_wallet_is_exclusive(wallet_path)
         assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
         backup_parent = Path(node.datadir_path) / "wal-backup"
         backed = probe.backupwallet(str(backup_parent))

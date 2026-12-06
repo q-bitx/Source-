@@ -978,7 +978,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
         // Need to completely rewrite the wallet file; if we don't, bdb might keep
         // bits of the unencrypted private key in slack space in the database file.
-        GetDatabase().Rewrite();
+        const bool rewrite_ok = GetDatabase().Rewrite();
 
         // BDB seems to have a bad habit of writing old data into
         // slack space in .dat files; that is bad if the old data is
@@ -994,6 +994,10 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         if (!pq_private_key.empty()) {
             memory_cleanse(pq_private_key.data(), pq_private_key.size());
             pq_private_key.clear();
+        }
+        if (!rewrite_ok) {
+            WalletLogPrintf("ERROR: wallet database rewrite failed. A loaded wallet is not left without its exclusive database lock.\n");
+            return false;
         }
     }
     NotifyStatusChanged(this);
@@ -4032,8 +4036,8 @@ bool CWallet::Lock()
 bool CWallet::FinishDilithiumDatabaseScrub()
 {
     AssertLockHeld(cs_wallet);
-    // Rewrites the database through SQLite. SQLite retires its own journal
-    // when the exclusive lock is released and then acquired again.
+    // Rewrites the database through SQLite. The connection stays in exclusive
+    // locking mode, and SQLite truncates its own rollback journal.
     // This does not erase SSD blocks, older backups, or external snapshots.
     if (!GetDatabase().Rewrite()) {
         WalletLogPrintf("ERROR: Dilithium database cleanup failed\n");

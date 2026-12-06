@@ -15,14 +15,24 @@
 #include <util/check.h>
 #include <streams.h>
 #include <wallet/crypter.h>
+#include <wallet/db.h>
 #include <wallet/dilithium_crypter.h>
+#include <wallet/sqlite.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
 
+#include <sqlite3.h>
+#include <util/fs.h>
+
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <stdexcept>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace wallet {
@@ -681,6 +691,237 @@ BOOST_AUTO_TEST_CASE(scrub_failure_is_not_success_and_retries)
     BOOST_CHECK(recovered == priv);
     memory_cleanse(priv.data(), priv.size());
     memory_cleanse(recovered.data(), recovered.size());
+}
+
+int OtherImmediate(const fs::path& file)
+{
+    sqlite3* probe{nullptr};
+    const std::string path{PathToString(file)};
+    const int opened = sqlite3_open_v2(path.c_str(), &probe, SQLITE_OPEN_READWRITE, nullptr);
+    if (opened != SQLITE_OK) {
+        sqlite3_close(probe);
+        return opened & 0xff;
+    }
+    sqlite3_busy_timeout(probe, 0);
+    const int rc = sqlite3_exec(probe, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+    sqlite3_exec(probe, "ROLLBACK", nullptr, nullptr, nullptr);
+    sqlite3_close(probe);
+    return rc & 0xff;
+}
+
+std::string ReadScalar(sqlite3* db, const char* sql)
+{
+    std::string value;
+    sqlite3_exec(db, sql, [](void* out, int columns, char** values, char**) -> int {
+        if (columns > 0 && values && values[0]) *static_cast<std::string*>(out) = values[0];
+        return 0;
+    }, &value, nullptr);
+    return value;
+}
+
+std::uintmax_t JournalBytes(const fs::path& file)
+{
+    std::error_code ec;
+    const fs::path journal{PathToString(file) + "-journal"};
+    if (!fs::exists(journal, ec) || ec) return 0;
+    return fs::file_size(journal, ec);
+}
+
+void PlantDeletedBlob(sqlite3* db)
+{
+    const int rc = sqlite3_exec(db,
+                                "CREATE TABLE qbx_plant(v BLOB);"
+                                "INSERT INTO qbx_plant VALUES(zeroblob(4000000));"
+                                "DELETE FROM qbx_plant;"
+                                "DROP TABLE qbx_plant;",
+                                nullptr, nullptr, nullptr);
+    BOOST_REQUIRE_EQUAL(rc, SQLITE_OK);
+}
+
+class FaultSQLiteDatabase : public SQLiteDatabase
+{
+public:
+    using SQLiteDatabase::SQLiteDatabase;
+    std::string fail_sql;
+    int fail_code{SQLITE_NOMEM};
+    int fail_remaining{0};
+    fs::path database_file;
+    bool other_blocked_during_failure{false};
+    bool saw_failure{false};
+
+    int ExecSql(const char* sql) override
+    {
+        if (fail_remaining > 0 && sql && fail_sql == sql) {
+            --fail_remaining;
+            saw_failure = true;
+            other_blocked_during_failure = OtherImmediate(database_file) == SQLITE_BUSY;
+            return fail_code;
+        }
+        return SQLiteDatabase::ExecSql(sql);
+    }
+};
+
+class LostLockDatabase : public SQLiteDatabase
+{
+public:
+    using SQLiteDatabase::SQLiteDatabase;
+    fs::path database_file;
+    bool other_blocked_during_failure{false};
+    int exclusive_failures{0};
+
+    bool HoldsExclusiveLock() const override { return false; }
+
+    int ExecSql(const char* sql) override
+    {
+        if (sql && std::string(sql).find("EXCLUSIVE") != std::string::npos) {
+            ++exclusive_failures;
+            other_blocked_during_failure = OtherImmediate(database_file) == SQLITE_BUSY;
+            return exclusive_failures == 1 ? SQLITE_IOERR : SQLITE_BUSY;
+        }
+        return SQLiteDatabase::ExecSql(sql);
+    }
+};
+
+class PauseSQLiteDatabase : public SQLiteDatabase
+{
+public:
+    using SQLiteDatabase::SQLiteDatabase;
+    std::atomic<bool> inside{false};
+    std::atomic<bool> release{false};
+
+    int ExecSql(const char* sql) override
+    {
+        if (sql && std::string(sql) == "BEGIN IMMEDIATE") {
+            inside = true;
+            while (!release.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        return SQLiteDatabase::ExecSql(sql);
+    }
+};
+
+fs::path FreshWalletDirectory(const std::string& name)
+{
+    const fs::path dir = fs::temp_directory_path() / "qbx-lock-invariant" / name;
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    return dir;
+}
+
+void ExpectRewriteFailureKeepsOwnership(const char* sql, int code, const std::string& name)
+{
+    const fs::path dir{FreshWalletDirectory(name)};
+    const fs::path file{dir / "wallet.dat"};
+    DatabaseOptions options;
+    {
+        FaultSQLiteDatabase db(dir, file, options);
+        db.database_file = file;
+        db.fail_sql = sql;
+        db.fail_code = code;
+        db.fail_remaining = 1;
+        PlantDeletedBlob(db.m_db);
+        BOOST_CHECK(!db.Rewrite());
+        BOOST_CHECK(db.saw_failure);
+        BOOST_CHECK(db.other_blocked_during_failure);
+        BOOST_CHECK(db.m_db != nullptr);
+        BOOST_CHECK(db.HoldsExclusiveLock());
+        BOOST_CHECK_EQUAL(OtherImmediate(file), SQLITE_BUSY);
+        const std::string marker{ReadScalar(db.m_db, "SELECT count(*) FROM sqlite_master WHERE name='qbx_journal_truncate'")};
+        BOOST_CHECK_EQUAL(marker, "0");
+        db.fail_remaining = 0;
+        BOOST_CHECK(db.Rewrite());
+        BOOST_CHECK(db.HoldsExclusiveLock());
+        BOOST_CHECK_EQUAL(JournalBytes(file), 0);
+        BOOST_CHECK_EQUAL(OtherImmediate(file), SQLITE_BUSY);
+    }
+    fs::remove_all(dir);
+}
+
+BOOST_AUTO_TEST_CASE(rewrite_truncates_journal_without_releasing_exclusive_lock)
+{
+    const fs::path dir{FreshWalletDirectory("success")};
+    const fs::path file{dir / "wallet.dat"};
+    DatabaseOptions options;
+    {
+        SQLiteDatabase db(dir, file, options);
+        PlantDeletedBlob(db.m_db);
+        const std::string journal_mode{ReadScalar(db.m_db, "PRAGMA journal_mode")};
+        const std::string synchronous{ReadScalar(db.m_db, "PRAGMA synchronous")};
+        BOOST_CHECK(journal_mode != "off" && journal_mode != "memory");
+        BOOST_CHECK(synchronous != "0");
+        BOOST_CHECK(db.Rewrite());
+        BOOST_CHECK(db.HoldsExclusiveLock());
+        BOOST_CHECK_EQUAL(ReadScalar(db.m_db, "PRAGMA locking_mode"), "exclusive");
+        BOOST_CHECK_EQUAL(ReadScalar(db.m_db, "PRAGMA journal_mode"), journal_mode);
+        BOOST_CHECK_EQUAL(ReadScalar(db.m_db, "PRAGMA synchronous"), synchronous);
+        BOOST_CHECK_EQUAL(ReadScalar(db.m_db, "PRAGMA journal_size_limit"), "-1");
+        BOOST_CHECK_EQUAL(JournalBytes(file), 0);
+        BOOST_CHECK_EQUAL(ReadScalar(db.m_db, "SELECT count(*) FROM sqlite_master WHERE name='qbx_journal_truncate'"), "0");
+        BOOST_CHECK_EQUAL(OtherImmediate(file), SQLITE_BUSY);
+        sqlite3_exec(db.m_db, "BEGIN", nullptr, nullptr, nullptr);
+        BOOST_CHECK(!db.Rewrite());
+        BOOST_CHECK(db.HoldsExclusiveLock());
+        BOOST_CHECK_EQUAL(OtherImmediate(file), SQLITE_BUSY);
+        sqlite3_exec(db.m_db, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+    fs::remove_all(dir);
+}
+
+BOOST_AUTO_TEST_CASE(rewrite_nomem_busy_and_ioerr_keep_the_exclusive_lock)
+{
+    ExpectRewriteFailureKeepsOwnership("COMMIT", SQLITE_NOMEM, "nomem-commit");
+    ExpectRewriteFailureKeepsOwnership("COMMIT", SQLITE_BUSY, "busy-commit");
+    ExpectRewriteFailureKeepsOwnership("COMMIT", SQLITE_IOERR, "ioerr-commit");
+    ExpectRewriteFailureKeepsOwnership("BEGIN IMMEDIATE", SQLITE_NOMEM, "nomem-begin");
+    ExpectRewriteFailureKeepsOwnership("PRAGMA journal_size_limit = 0", SQLITE_IOERR, "ioerr-limit");
+    ExpectRewriteFailureKeepsOwnership("VACUUM", SQLITE_BUSY, "busy-vacuum");
+}
+
+BOOST_AUTO_TEST_CASE(rewrite_closes_database_when_exclusive_lock_cannot_be_restored)
+{
+    const fs::path dir{FreshWalletDirectory("abandon")};
+    const fs::path file{dir / "wallet.dat"};
+    DatabaseOptions options;
+    {
+        LostLockDatabase db(dir, file, options);
+        db.database_file = file;
+        PlantDeletedBlob(db.m_db);
+        BOOST_CHECK(!db.Rewrite());
+        BOOST_CHECK(db.other_blocked_during_failure);
+        BOOST_CHECK(db.exclusive_failures >= 2);
+        BOOST_CHECK(db.m_db == nullptr);
+        BOOST_CHECK(!db.HoldsExclusiveLock());
+        BOOST_CHECK_THROW(db.MakeBatch(), std::runtime_error);
+        BOOST_CHECK_EQUAL(OtherImmediate(file), SQLITE_OK);
+    }
+    fs::remove_all(dir);
+}
+
+BOOST_AUTO_TEST_CASE(rewrite_blocks_another_connection_during_the_successful_transaction)
+{
+    const fs::path dir{FreshWalletDirectory("concurrent")};
+    const fs::path file{dir / "wallet.dat"};
+    DatabaseOptions options;
+    {
+        PauseSQLiteDatabase db(dir, file, options);
+        PlantDeletedBlob(db.m_db);
+        bool rewrite_ok{false};
+        std::thread worker([&] { rewrite_ok = db.Rewrite(); });
+        for (int i = 0; i < 1000 && !db.inside.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        BOOST_REQUIRE(db.inside.load());
+        const int during = OtherImmediate(file);
+        db.release = true;
+        worker.join();
+        BOOST_CHECK(rewrite_ok);
+        BOOST_CHECK_EQUAL(during, SQLITE_BUSY);
+        BOOST_CHECK(db.HoldsExclusiveLock());
+        BOOST_CHECK_EQUAL(OtherImmediate(file), SQLITE_BUSY);
+        BOOST_CHECK_EQUAL(JournalBytes(file), 0);
+    }
+    fs::remove_all(dir);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
