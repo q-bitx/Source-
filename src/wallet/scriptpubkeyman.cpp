@@ -20,6 +20,8 @@
 #include <util/translation.h>
 #include <wallet/scriptpubkeyman.h>
 #include <crypto/dilithium_key.h>
+#include <support/cleanse.h>
+#include <wallet/dilithium_crypter.h>
 
 #include <optional>
 
@@ -2159,11 +2161,15 @@ isminetype DescriptorScriptPubKeyMan::IsMine(const CScript& script) const
 bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master_key)
 {
     LOCK(cs_desc_man);
+    // Leftover plaintext ECDSA keys mean the wallet was not fully encrypted.
+    // Plaintext Dilithium keys are tolerated here so a v0.4.0 wallet, which
+    // stored them unencrypted, can still unlock and then migrate them.
     if (!m_map_keys.empty()) {
         return false;
     }
 
-    bool keyPass = m_map_crypted_keys.empty(); // Always pass when there are no encrypted keys
+    const bool nothing_crypted = m_map_crypted_keys.empty() && m_map_crypted_dilithium_keys.empty();
+    bool keyPass = nothing_crypted;
     bool keyFail = false;
     for (const auto& mi : m_map_crypted_keys) {
         const CPubKey &pubkey = mi.second.first;
@@ -2176,6 +2182,21 @@ bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master
         keyPass = true;
         if (m_decryption_thoroughly_checked)
             break;
+    }
+    if (!keyFail) {
+        for (const auto& mi : m_map_crypted_dilithium_keys) {
+            const std::vector<unsigned char>& pubkey = mi.second.first;
+            const std::vector<unsigned char>& crypted_secret = mi.second.second;
+            std::vector<unsigned char> secret;
+            if (!DecryptStoredDilithiumSecret(master_key, crypted_secret, pubkey, mi.first, secret)) {
+                keyFail = true;
+                break;
+            }
+            memory_cleanse(secret.data(), secret.size());
+            keyPass = true;
+            if (m_decryption_thoroughly_checked)
+                break;
+        }
     }
     if (keyPass && keyFail) {
         LogPrintf("The wallet is probably corrupted: Some keys decrypt but not all.\n");
@@ -2191,7 +2212,7 @@ bool DescriptorScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master
 bool DescriptorScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, WalletBatch* batch)
 {
     LOCK(cs_desc_man);
-    if (!m_map_crypted_keys.empty()) {
+    if (!m_map_crypted_keys.empty() || !m_map_crypted_dilithium_keys.empty()) {
         return false;
     }
 
@@ -2208,6 +2229,11 @@ bool DescriptorScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, Walle
         batch->WriteCryptedDescriptorKey(GetID(), pubkey, crypted_secret);
     }
     m_map_keys.clear();
+    // Existing Dilithium secrets were previously skipped. Encrypt them in the
+    // same transaction and keep the plaintext map if a write fails.
+    if (!EncryptPlaintextDilithiumKeys(master_key, *batch, /*wipe_plaintext=*/true)) {
+        return false;
+    }
     return true;
 }
 
@@ -2449,21 +2475,36 @@ bool DescriptorScriptPubKeyMan::AddDilithiumKeyWithDB(WalletBatch& batch, const 
             return false;
         }
 
+        if (!DilithiumSecretMatchesPubKey(vchPrivKey, vchPubKey)) {
+            WalletLogPrintf("ERROR: refusing to store a Dilithium secret that does not match its public key\n");
+            return false;
+        }
         std::vector<unsigned char> crypted_secret;
         CKeyingMaterial secret(vchPrivKey.begin(), vchPrivKey.end());
+        const uint256 iv = DilithiumKeyEncryptionIV(vchPubKey);
         if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
-                return EncryptSecret(encryption_key, secret, uint256(keyid), crypted_secret);
+                return EncryptSecret(encryption_key, secret, iv, crypted_secret);
             })) {
             return false;
         }
-        m_map_crypted_dilithium_keys[keyid] = std::make_pair(vchPubKey, crypted_secret);
-        m_map_dilithium_pubkeys[keyid] = vchPubKey;
-        // Write public key separately for encrypted keys too
+        std::vector<unsigned char> roundtrip;
+        if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
+                return DecryptDilithiumSecret(encryption_key, crypted_secret, vchPubKey, keyid, roundtrip);
+            })) {
+            memory_cleanse(roundtrip.data(), roundtrip.size());
+            return false;
+        }
+        memory_cleanse(roundtrip.data(), roundtrip.size());
         if (!batch.WriteDilithiumPubKey(keyid, vchPubKey)) {
             return false;
         }
         CKeyMetadata keyMeta(GetTime());
-        return batch.WriteCryptedDilithiumKeyByID(keyid, crypted_secret, keyMeta);
+        if (!batch.WriteCryptedDilithiumKeyByID(keyid, crypted_secret, keyMeta)) {
+            return false;
+        }
+        m_map_crypted_dilithium_keys[keyid] = std::make_pair(vchPubKey, crypted_secret);
+        m_map_dilithium_pubkeys[keyid] = vchPubKey;
+        return true;
     } else {
         m_map_dilithium_keys[keyid] = vchPrivKey;
         m_map_dilithium_pubkeys[keyid] = vchPubKey;
@@ -2501,14 +2542,27 @@ bool DescriptorScriptPubKeyMan::LoadDilithiumKey(const CKeyID& keyid, const std:
     // Use the computed keyid from the pubkey (this is the correct one)
     // Store the key with the correct keyid derived from the Dilithium pubkey
     CKeyID actual_keyid = computed_keyid;
-    if (actual_keyid != keyid) {
-        LogPrintf("WARNING: Dilithium keyid mismatch in LoadDilithiumKey. Passed keyid=%s, computed from pubkey=%s. Using computed keyid.\n",
-            HexStr(keyid), HexStr(actual_keyid));
+    const auto existing = m_map_dilithium_keys.find(actual_keyid);
+    const auto existing_pub = m_map_dilithium_pubkeys.find(actual_keyid);
+    if (existing != m_map_dilithium_keys.end()) {
+        const bool same_secret = existing->second == vchPrivKey;
+        const bool same_pub = existing_pub != m_map_dilithium_pubkeys.end() && existing_pub->second == vchPubKey;
+        if (!same_secret || !same_pub) {
+            // Keep the first key and every database id. Migration must fail
+            // before it deletes any of these rows.
+            m_dilithium_plaintext_conflict = true;
+            LogPrintf("ERROR: conflicting Dilithium plaintext records for %s. Stored id %s does not match the key already loaded. Records will be kept.\n",
+                HexStr(actual_keyid), HexStr(keyid));
+        }
+    } else {
+        m_map_dilithium_keys[actual_keyid] = vchPrivKey;
+        m_map_dilithium_pubkeys[actual_keyid] = vchPubKey;
     }
-    
-    // Store the key in memory with the correct keyid
-    m_map_dilithium_keys[actual_keyid] = vchPrivKey;
-    m_map_dilithium_pubkeys[actual_keyid] = vchPubKey;
+    if (actual_keyid != keyid) {
+        LogPrintf("WARNING: Dilithium keyid mismatch in LoadDilithiumKey. Passed keyid=%s, computed from pubkey=%s. Using computed keyid and remembering the stored record id.\n",
+            HexStr(keyid), HexStr(actual_keyid));
+        m_dilithium_record_ids[actual_keyid].insert(keyid);
+    }
     return true;
 }
 
@@ -2520,42 +2574,153 @@ bool DescriptorScriptPubKeyMan::LoadDilithiumKeyFromDB(const CKeyID& keyid, cons
 bool DescriptorScriptPubKeyMan::LoadCryptedDilithiumKey(const CKeyID& keyid, const std::vector<unsigned char>& vchPubKey, const std::vector<unsigned char>& vchCryptedSecret)
 {
     LOCK(cs_desc_man);
-    // For descriptor wallets, store the encrypted key in memory
-    m_map_crypted_dilithium_keys[keyid] = std::make_pair(vchPubKey, vchCryptedSecret);
-    m_map_dilithium_pubkeys[keyid] = vchPubKey;
+    CDilithiumPubKey dil_pub(vchPubKey);
+    if (!dil_pub.IsValid()) {
+        LogPrintf("ERROR: Invalid Dilithium public key in LoadCryptedDilithiumKey\n");
+        return false;
+    }
+    const CKeyID computed{dil_pub.GetID()};
+    // Keep the record. Index it by the public key's id so address lookup
+    // still finds it when the stored id and the public key disagree.
+    const CKeyID stored_id = (computed == keyid) ? keyid : computed;
+    if (stored_id != keyid) {
+        LogPrintf("WARNING: encrypted Dilithium keyid mismatch. DB keyid=%s, computed=%s. Using computed keyid.\n",
+                  HexStr(keyid), HexStr(computed));
+        m_dilithium_record_ids[stored_id].insert(keyid);
+    }
+    if (vchCryptedSecret.empty()) {
+        LogPrintf("ERROR: empty encrypted Dilithium secret for %s\n", HexStr(stored_id));
+        return false;
+    }
+    m_map_crypted_dilithium_keys[stored_id] = std::make_pair(vchPubKey, vchCryptedSecret);
+    m_map_dilithium_pubkeys[stored_id] = vchPubKey;
+    return true;
+}
+
+bool DescriptorScriptPubKeyMan::HasPlaintextDilithiumKeys() const
+{
+    AssertLockHeld(cs_desc_man);
+    return !m_map_dilithium_keys.empty();
+}
+
+void DescriptorScriptPubKeyMan::WipePlaintextDilithiumKeys()
+{
+    AssertLockHeld(cs_desc_man);
+    for (auto& entry : m_map_dilithium_keys) {
+        if (!entry.second.empty()) {
+            memory_cleanse(entry.second.data(), entry.second.size());
+        }
+    }
+    for (const auto& entry : m_map_dilithium_keys) {
+        m_dilithium_record_ids.erase(entry.first);
+    }
+    m_map_dilithium_keys.clear();
+    m_dilithium_plaintext_conflict = false;
+}
+
+bool DescriptorScriptPubKeyMan::DecryptStoredDilithiumSecret(const CKeyingMaterial& master_key, const std::vector<unsigned char>& crypted, const std::vector<unsigned char>& pubkey, const CKeyID& keyid, std::vector<unsigned char>& secret) const
+{
+    AssertLockHeld(cs_desc_man);
+    if (DecryptDilithiumSecret(master_key, crypted, pubkey, keyid, secret)) {
+        return true;
+    }
+    const auto db_ids = m_dilithium_record_ids.find(keyid);
+    if (db_ids == m_dilithium_record_ids.end()) {
+        return false;
+    }
+    // Ciphertext written by a build that used a stored key id as the IV
+    // still has to decrypt. New ciphertext uses the public-key hash IV.
+    for (const CKeyID& stored_id : db_ids->second) {
+        if (stored_id == keyid) continue;
+        if (!secret.empty()) {
+            memory_cleanse(secret.data(), secret.size());
+            secret.clear();
+        }
+        if (DecryptDilithiumSecret(master_key, crypted, pubkey, stored_id, secret)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DescriptorScriptPubKeyMan::EncryptPlaintextDilithiumKeys(const CKeyingMaterial& master_key, WalletBatch& batch, bool wipe_plaintext)
+{
+    AssertLockHeld(cs_desc_man);
+    if (m_dilithium_plaintext_conflict) {
+        WalletLogPrintf("ERROR: Dilithium plaintext records conflict; encryption aborted and every plaintext row is retained\n");
+        return false;
+    }
+    if (m_map_dilithium_keys.empty()) {
+        return true;
+    }
+
+    struct StagedKey {
+        CKeyID id;
+        std::vector<CKeyID> record_ids;
+        std::vector<unsigned char> pubkey;
+        std::vector<unsigned char> crypted;
+    };
+    std::vector<StagedKey> staged;
+    staged.reserve(m_map_dilithium_keys.size());
+
+    for (const auto& entry : m_map_dilithium_keys) {
+        const CKeyID& keyid = entry.first;
+        const std::vector<unsigned char>& priv = entry.second;
+        const auto pub_it = m_map_dilithium_pubkeys.find(keyid);
+        if (pub_it == m_map_dilithium_pubkeys.end()) {
+            WalletLogPrintf("ERROR: Dilithium public key missing for %s; encryption aborted and plaintext retained\n", HexStr(keyid));
+            return false;
+        }
+        const std::vector<unsigned char>& pubkey = pub_it->second;
+        if (!DilithiumSecretMatchesPubKey(priv, pubkey)) {
+            WalletLogPrintf("ERROR: Dilithium secret does not match public key %s; encryption aborted and plaintext retained\n", HexStr(keyid));
+            return false;
+        }
+        CKeyingMaterial secret(priv.begin(), priv.end());
+        std::vector<unsigned char> crypted;
+        if (!EncryptSecret(master_key, secret, DilithiumKeyEncryptionIV(pubkey), crypted)) {
+            return false;
+        }
+        std::vector<unsigned char> roundtrip;
+        if (!DecryptDilithiumSecret(master_key, crypted, pubkey, keyid, roundtrip)) {
+            if (!roundtrip.empty()) memory_cleanse(roundtrip.data(), roundtrip.size());
+            return false;
+        }
+        memory_cleanse(roundtrip.data(), roundtrip.size());
+        std::vector<CKeyID> record_ids;
+        const auto db_ids = m_dilithium_record_ids.find(keyid);
+        if (db_ids != m_dilithium_record_ids.end()) {
+            record_ids.assign(db_ids->second.begin(), db_ids->second.end());
+        }
+        staged.push_back(StagedKey{keyid, std::move(record_ids), pubkey, std::move(crypted)});
+    }
+
+    // Database writes happen before any plaintext is removed from memory.
+    for (const StagedKey& item : staged) {
+        if (!batch.WriteDilithiumPubKey(item.id, item.pubkey)) {
+            return false;
+        }
+        CKeyMetadata meta(GetTime());
+        const CKeyID primary = item.record_ids.empty() ? CKeyID{} : item.record_ids.front();
+        if (!batch.WriteCryptedDilithiumKeyByID(item.id, item.crypted, meta, primary, item.record_ids)) {
+            return false;
+        }
+    }
+    for (const StagedKey& item : staged) {
+        m_map_crypted_dilithium_keys[item.id] = std::make_pair(item.pubkey, item.crypted);
+        m_map_dilithium_pubkeys[item.id] = item.pubkey;
+    }
+    if (wipe_plaintext) {
+        WipePlaintextDilithiumKeys();
+    }
     return true;
 }
 
 bool DescriptorScriptPubKeyMan::GetDilithiumKey_Locked(const CKeyID& keyid, std::vector<unsigned char>& vchPrivKey) const
 {
     AssertLockHeld(cs_desc_man);
-    
-    // Check unencrypted keys first
-    if (!m_storage.HasEncryptionKeys()) {
-        DilithiumKeyMap::const_iterator mi = m_map_dilithium_keys.find(keyid);
-        if (mi != m_map_dilithium_keys.end()) {
-            vchPrivKey = mi->second;
-            return true;
-        }
-    }
-    
-    // Check encrypted keys
-    CryptedDilithiumKeyMap::const_iterator mi = m_map_crypted_dilithium_keys.find(keyid);
-    if (mi != m_map_crypted_dilithium_keys.end()) {
-        if (m_storage.HasEncryptionKeys()) {
-            const std::vector<unsigned char>& crypted_secret = mi->second.second;
-            CKeyingMaterial secret;
-            if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
-                    return DecryptSecret(encryption_key, crypted_secret, uint256(keyid), secret);
-                })) {
-                return false;
-            }
-            vchPrivKey.assign(secret.begin(), secret.end());
-            return true;
-        }
-    }
-    
-    return false;
+    std::vector<unsigned char> pubkey;
+    return GetDilithiumKeys(keyid, vchPrivKey, pubkey);
 }
 
 bool DescriptorScriptPubKeyMan::GetDilithiumKey(const CKeyID& keyid, std::vector<unsigned char>& vchPrivKey) const
@@ -2567,49 +2732,58 @@ bool DescriptorScriptPubKeyMan::GetDilithiumKey(const CKeyID& keyid, std::vector
 bool DescriptorScriptPubKeyMan::GetDilithiumKeys(const CKeyID& keyid, std::vector<unsigned char>& vchPrivKey, std::vector<unsigned char>& vchPubKey) const
 {
     LOCK(cs_desc_man);
-    
-    // Check encrypted keys first (they store public key in the pair)
-    CryptedDilithiumKeyMap::const_iterator mi_enc = m_map_crypted_dilithium_keys.find(keyid);
-    if (mi_enc != m_map_crypted_dilithium_keys.end()) {
-        if (m_storage.HasEncryptionKeys()) {
-            // Public key is stored in the first element of the pair
+    vchPrivKey.clear();
+    vchPubKey.clear();
+
+    const bool encrypted = m_storage.HasEncryptionKeys();
+    // A locked wallet must not reveal a Dilithium secret, including a
+    // plaintext secret left behind by a pre-fix encryptwallet.
+    if (encrypted && m_storage.IsLocked()) {
+        return false;
+    }
+
+    if (encrypted) {
+        const auto mi_enc = m_map_crypted_dilithium_keys.find(keyid);
+        if (mi_enc != m_map_crypted_dilithium_keys.end()) {
             vchPubKey = mi_enc->second.first;
-            // Decrypt private key
             const std::vector<unsigned char>& crypted_secret = mi_enc->second.second;
-            CKeyingMaterial secret;
             if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& encryption_key) {
-                    return DecryptSecret(encryption_key, crypted_secret, uint256(keyid), secret);
+                    return DecryptStoredDilithiumSecret(encryption_key, crypted_secret, vchPubKey, keyid, vchPrivKey);
                 })) {
+                if (!vchPrivKey.empty()) memory_cleanse(vchPrivKey.data(), vchPrivKey.size());
+                vchPrivKey.clear();
+                vchPubKey.clear();
                 return false;
             }
-            vchPrivKey.assign(secret.begin(), secret.end());
             return true;
         }
     }
-    
-    // Check unencrypted keys (private key only, public key must be retrieved from wallet's map_dilithium_pub)
-    DilithiumKeyMap::const_iterator mi = m_map_dilithium_keys.find(keyid);
-    if (mi != m_map_dilithium_keys.end()) {
-        vchPrivKey = mi->second;
-        const auto pub = m_map_dilithium_pubkeys.find(keyid);
-        if (pub != m_map_dilithium_pubkeys.end()) {
-            vchPubKey = pub->second;
-        }
-        return true;
+
+    const auto mi = m_map_dilithium_keys.find(keyid);
+    if (mi == m_map_dilithium_keys.end()) {
+        return false;
     }
-    
-    return false;
+    vchPrivKey = mi->second;
+    const auto pub = m_map_dilithium_pubkeys.find(keyid);
+    if (pub != m_map_dilithium_pubkeys.end()) {
+        vchPubKey = pub->second;
+    }
+    if (!vchPubKey.empty() && !DilithiumSecretMatchesPubKey(vchPrivKey, vchPubKey)) {
+        memory_cleanse(vchPrivKey.data(), vchPrivKey.size());
+        vchPrivKey.clear();
+        vchPubKey.clear();
+        return false;
+    }
+    return true;
 }
 
 bool DescriptorScriptPubKeyMan::HaveDilithiumKey_Locked(const CKeyID& keyid) const
 {
     AssertLockHeld(cs_desc_man);
     
-    if (!m_storage.HasEncryptionKeys()) {
-        return m_map_dilithium_keys.count(keyid) > 0;
-    } else {
-        return m_map_crypted_dilithium_keys.count(keyid) > 0;
-    }
+    // Ownership does not depend on the lock. Private-key reads are refused
+    // separately while the wallet is locked.
+    return m_map_dilithium_keys.count(keyid) > 0 || m_map_crypted_dilithium_keys.count(keyid) > 0;
 }
 
 bool DescriptorScriptPubKeyMan::HaveDilithiumKey(const CKeyID& keyid) const
@@ -2648,6 +2822,8 @@ bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(WalletBatch& batch, co
 bool DescriptorScriptPubKeyMan::IsHDEnabled() const
 {
     LOCK(cs_desc_man);
+    // Dilithium placeholder managers have no Bitcoin descriptor.
+    if (!m_wallet_descriptor.descriptor) return false;
     return m_wallet_descriptor.descriptor->IsRange();
 }
 
@@ -2670,7 +2846,7 @@ bool DescriptorScriptPubKeyMan::HavePrivateKeys() const
 bool DescriptorScriptPubKeyMan::HaveCryptedKeys() const
 {
     LOCK(cs_desc_man);
-    return !m_map_crypted_keys.empty();
+    return !m_map_crypted_keys.empty() || !m_map_crypted_dilithium_keys.empty();
 }
 
 std::optional<int64_t> DescriptorScriptPubKeyMan::GetOldestKeyPoolTime() const
@@ -3110,6 +3286,10 @@ void DescriptorScriptPubKeyMan::UpgradeDescriptorCache()
 {
     LOCK(cs_desc_man);
     if (m_storage.IsLocked() || m_storage.IsWalletFlagSet(WALLET_FLAG_LAST_HARDENED_XPUB_CACHED)) {
+        return;
+    }
+    // Dilithium placeholder managers have no Bitcoin descriptor to expand.
+    if (!m_wallet_descriptor.descriptor) {
         return;
     }
 

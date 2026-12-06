@@ -78,31 +78,18 @@ Users, miners, pools and exchanges should keep nodes updated, monitor activation
 
 ## 📦 Wallets and downloads
 
-**[Latest release](https://github.com/q-bitx/Source-/releases/latest)** · **[Q-BitX v0.4.0](https://github.com/q-bitx/Source-/releases/tag/v0.4.0)**
-
-Q-BitX v0.4.0 includes Core and CLI binaries for Linux and Windows, plus the Qt 6 / QML desktop wallet for both platforms.
+**[Q-BitX Core v0.4.2 release and upgrade notes](https://github.com/q-bitx/Source-/releases/tag/v0.4.2)**
 
 | Package | Download |
 | --- | --- |
-| Windows GUI wallet installer | [QBitX-Wallet-Setup-0.4.0.exe](https://github.com/q-bitx/Source-/releases/download/v0.4.0/QBitX-Wallet-Setup-0.4.0.exe) |
-| Linux GUI wallet — Ubuntu 24.04 amd64 | [QBitX-Wallet-0.4.0-ubuntu24.04-amd64.deb](https://github.com/q-bitx/Source-/releases/download/v0.4.0/QBitX-Wallet-0.4.0-ubuntu24.04-amd64.deb) |
-| Linux GUI wallet — x86-64 archive | [QBitX-Wallet-0.4.0-linux-x86_64.tar.gz](https://github.com/q-bitx/Source-/releases/download/v0.4.0/QBitX-Wallet-0.4.0-linux-x86_64.tar.gz) |
-| Linux Core + CLI — x86-64 | [qbitx-v0.4.0-linux.tar.gz](https://github.com/q-bitx/Source-/releases/download/v0.4.0/qbitx-v0.4.0-linux.tar.gz) |
-| Windows Core + CLI — x86-64 | [qbitx-v0.4.0-windows.zip](https://github.com/q-bitx/Source-/releases/download/v0.4.0/qbitx-v0.4.0-windows.zip) |
-| SHA-256 checksums — all packages | [SHA256SUMS.txt](https://github.com/q-bitx/Source-/releases/download/v0.4.0/SHA256SUMS.txt) |
-| SHA-256 checksums — Linux GUI | [SHA256SUMS-linux-gui.txt](https://github.com/q-bitx/Source-/releases/download/v0.4.0/SHA256SUMS-linux-gui.txt) |
+| Linux Core + CLI (x86-64) | [qbitx-v0.4.2-linux.tar.gz](https://github.com/q-bitx/Source-/releases/download/v0.4.2/qbitx-v0.4.2-linux.tar.gz) |
+| Windows Core + CLI (x64) | [qbitx-v0.4.2-windows-x64.zip](https://github.com/q-bitx/Source-/releases/download/v0.4.2/qbitx-v0.4.2-windows-x64.zip) |
+| Linux desktop wallet v0.4.0 with Core v0.4.2 | [QBitX-Wallet-0.4.0-Core-0.4.2-linux-x86_64.tar.gz](https://github.com/q-bitx/Source-/releases/download/v0.4.2/QBitX-Wallet-0.4.0-Core-0.4.2-linux-x86_64.tar.gz) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/q-bitx/Source-/releases/download/v0.4.2/SHA256SUMS.txt) |
 
-Linux packages require **glibc 2.38 or newer**. The `.deb` targets **Ubuntu 24.04 amd64**. The Linux GUI archive also requires compatible Qt 6 runtime libraries and QML modules; see the README inside the archive.
+Linux packages require glibc 2.38 or newer and the GCC 13-era libstdc++ runtime. Keep the bundled `lib/` and `licenses/` directories alongside the executables. The Linux desktop wallet also requires Qt 6 runtime libraries and QML modules. Extract the archive and run `./qbitx-gui` after installing the runtimes listed in `README-GUI.txt`.
 
-Linux Core and GUI packages include private LevelDB, Snappy, libevent and SQLite runtimes. **Keep the `lib/` and `licenses/` directories alongside the executables**; a system `libleveldb.so.1d` package is not required.
-
-Verify the SHA-256 checksums before installing. Back up your wallet and stop the existing node before upgrading. GUI fixes have been incorporated into the v0.4.0 assets; download the packages again if you have an earlier copy. Changing the data directory in GUI Settings takes effect after fully exiting and restarting the wallet; existing data is not moved automatically.
-
-### Install the Linux GUI on Ubuntu 24.04
-
-```bash
-sudo apt install ./QBitX-Wallet-0.4.0-ubuntu24.04-amd64.deb
-```
+Verify the SHA-256 checksums before installing. Back up each wallet and stop the existing node before upgrading. Unlock encrypted wallets to complete migration, verify your balances, and create fresh backups. No blockchain reindexing is required. A data directory change in GUI Settings takes effect after restarting the wallet. Existing data stays in its original directory.
 
 ---
 
@@ -119,10 +106,10 @@ Use a glibc-based Linux system with glibc 2.38 or newer. The current Core archiv
 
 ### 2. Download and unpack
 
-Download `qbitx-v0.4.0-linux.tar.gz` from the verified GitHub release assets, then run:
+Download `qbitx-v0.4.2-linux.tar.gz` from the verified GitHub release assets, then run:
 
 ```bash
-tar -xzf qbitx-v0.4.0-linux.tar.gz
+tar -xzf qbitx-v0.4.2-linux.tar.gz
 chmod +x qbitx qbitx-cli
 ```
 
@@ -170,11 +157,7 @@ In another terminal:
 
 ## 🪟 Quick start: Windows
 
-Download the Windows release package from:
-
-```text
-https://github.com/q-bitx/Source-/releases/latest
-```
+Download and extract the [Windows x64 Core and CLI ZIP](https://github.com/q-bitx/Source-/releases/download/v0.4.2/qbitx-v0.4.2-windows-x64.zip).
 
 Included Windows command-line programs:
 
@@ -183,7 +166,6 @@ qbitx.exe
 qbitx-cli.exe
 ```
 
-For the desktop wallet, install [QBitX-Wallet-Setup-0.4.0.exe](https://github.com/q-bitx/Source-/releases/download/v0.4.0/QBitX-Wallet-Setup-0.4.0.exe). The ZIP archive above is for command-line Core and CLI usage.
 
 PowerShell example:
 

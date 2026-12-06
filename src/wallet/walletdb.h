@@ -12,6 +12,7 @@
 #include <key.h>
 
 #include <stdint.h>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,7 @@ extern const std::string DILITHIUM_KEY;
 extern const std::string DILITHIUM_PUBKEY;
 extern const std::string DILITHIUM_CRYPTED_KEY;
 extern const std::string DILITHIUM_KEYMETA;
+extern const std::string DILITHIUM_SCRUB;
 
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
@@ -256,7 +258,12 @@ public:
     bool WriteDilithiumKey(const CKeyID& keyid, const std::vector<unsigned char>& vchPubKey, const std::vector<unsigned char>& vchPrivKey);
     // Dilithium key storage methods for descriptor wallets
     bool WriteDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchPrivKey, const CKeyMetadata& keyMeta);
-    bool WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta);
+    // plaintext_record_id and alias_ids are the database ids of the plaintext
+    // rows for this key. Every one of them is erased in this same write.
+    // A null plaintext_record_id means the only row uses keyID.
+    bool WriteCryptedDilithiumKeyByID(const CKeyID& keyID, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta, const CKeyID& plaintext_record_id = CKeyID(), std::span<const CKeyID> alias_ids = {});
+    bool WriteDilithiumScrubPending();
+    bool EraseDilithiumScrubPending();
     bool WriteDilithiumPubKey(const CKeyID& keyID, const std::vector<unsigned char>& vchPubKey);
     bool WriteMasterKey(unsigned int nID, const CMasterKey& kMasterKey);
     bool EraseMasterKey(unsigned int id);

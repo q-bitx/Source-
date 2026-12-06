@@ -68,6 +68,9 @@ RPCHelpMan walletpassphrase()
         }
 
         if (!pwallet->Unlock(strWalletPass)) {
+            if (pwallet->GetUnlockStatus() == WalletUnlockStatus::MIGRATION_FAILED) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "Error: The wallet passphrase was accepted, but Dilithium key migration or database cleanup did not finish. The wallet remains locked.");
+            }
             // Check if the passphrase has a null character (see #27067 for details)
             if (strWalletPass.find('\0') == std::string::npos) {
                 throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
@@ -153,6 +156,9 @@ RPCHelpMan walletpassphrasechange()
     }
 
     if (!pwallet->ChangeWalletPassphrase(strOldWalletPass, strNewWalletPass)) {
+        if (pwallet->GetUnlockStatus() == WalletUnlockStatus::MIGRATION_FAILED) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Error: The wallet passphrase was accepted, but Dilithium key migration or database cleanup did not finish. The wallet remains locked.");
+        }
         // Check if the old passphrase had a null character (see #27067 for details)
         if (strOldWalletPass.find('\0') == std::string::npos) {
             throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");

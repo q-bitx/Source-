@@ -8,6 +8,7 @@ add_library(bitcoin_wallet STATIC EXCLUDE_FROM_ALL
   coinselection.cpp
   context.cpp
   crypter.cpp
+  dilithium_crypter.cpp
   db.cpp
   dump.cpp
   #external_signer_scriptpubkeyman.cpp

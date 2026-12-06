@@ -104,6 +104,7 @@ class MockableDatabase : public WalletDatabase
 public:
     MockableData m_records;
     bool m_pass{true};
+    bool m_rewrite_pass{true};
 
     MockableDatabase(MockableData records = {}) : WalletDatabase(), m_records(records) {}
     ~MockableDatabase() = default;
@@ -112,7 +113,7 @@ public:
     void AddRef() override {}
     void RemoveRef() override {}
 
-    bool Rewrite(const char* pszSkip=nullptr) override { return m_pass; }
+    bool Rewrite(const char* pszSkip=nullptr) override { return m_pass && m_rewrite_pass; }
     bool Backup(const std::string& strDest) const override { return m_pass; }
     void Flush() override {}
     void Close() override {}

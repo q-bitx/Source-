@@ -104,6 +104,7 @@ class SQLiteDatabase : public WalletDatabase
 {
 private:
     const bool m_mock{false};
+    bool m_abandoned{false};
 
     const std::string m_dir_path;
 
@@ -174,8 +175,21 @@ public:
     /** Return true if there is an on-going txn in this connection */
     bool HasActiveTxn();
 
+    bool IsOpen() const override { return m_db != nullptr; }
+
+    /** True only when this connection holds SQLite's exclusive file lock.
+     *  The locking_mode pragma is not used: it can say EXCLUSIVE while the lock is absent.
+     */
+    virtual bool HoldsExclusiveLock() const;
+
     sqlite3* m_db{nullptr};
     bool m_use_unsafe_sync;
+
+protected:
+    virtual int ExecSql(const char* sql);
+    bool TryReacquireExclusive();
+    bool EnsureExclusiveOrAbandon(const char* reason);
+    void AbandonConnection(const char* reason);
 };
 
 std::unique_ptr<SQLiteDatabase> MakeSQLiteDatabase(const fs::path& path, const DatabaseOptions& options, DatabaseStatus& status, bilingual_str& error);

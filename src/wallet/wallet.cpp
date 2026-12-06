@@ -67,6 +67,7 @@
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/context.h>
+#include <scheduler.h>
 #include <wallet/crypter.h>
 #include <wallet/db.h>
 //#include <wallet/external_signer_scriptpubkeyman.h>
@@ -600,6 +601,7 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
 {
     CCrypter crypter;
     CKeyingMaterial _vMasterKey;
+    m_unlock_status = WalletUnlockStatus::BAD_PASSPHRASE;
 
     {
         LOCK(cs_wallet);
@@ -616,6 +618,9 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
                 UpgradeDescriptorCache();
                 return true;
             }
+            if (m_unlock_status == WalletUnlockStatus::MIGRATION_FAILED) {
+                return false;
+            }
         }
     }
     return false;
@@ -623,6 +628,8 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
 
 bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase)
 {
+    // This call's result must not reuse a migration failure from an earlier RPC.
+    m_unlock_status = WalletUnlockStatus::BAD_PASSPHRASE;
     bool fWasLocked = IsLocked();
 
     {
@@ -869,14 +876,51 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
     {
         LOCK2(m_relock_mutex, cs_wallet);
+        // The legacy ScriptPubKeyMan encryption path does not cover Dilithium
+        // secrets. Reporting success would leave them in plaintext.
+        if (!IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS)) {
+            if (!map_dilithium_priv.empty() || !pq_private_key.empty()) {
+                WalletLogPrintf("ERROR: encryptwallet refused: legacy wallets cannot encrypt Dilithium private keys\n");
+                return false;
+            }
+        }
+        if (!pq_private_key.empty()) {
+            WalletLogPrintf("ERROR: encryptwallet refused: standalone pqprivkey is not covered by descriptor Dilithium encryption\n");
+            return false;
+        }
+        for (const auto& entry : map_dilithium_priv) {
+            bool housed = false;
+            for (ScriptPubKeyMan* spkm : GetAllScriptPubKeyMans()) {
+                if (auto* desc = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm)) {
+                    if (desc->HaveDilithiumKey(entry.first)) {
+                        housed = true;
+                        break;
+                    }
+                }
+            }
+            if (!housed) {
+                WalletLogPrintf("ERROR: encryptwallet refused: Dilithium key %s exists only in map_dilithium_priv\n", HexStr(entry.first));
+                return false;
+            }
+        }
         mapMasterKeys[++nMasterKeyMaxID] = kMasterKey;
         WalletBatch* encrypted_batch = new WalletBatch(GetDatabase());
         if (!encrypted_batch->TxnBegin()) {
+            mapMasterKeys.erase(nMasterKeyMaxID);
+            --nMasterKeyMaxID;
             delete encrypted_batch;
             encrypted_batch = nullptr;
             return false;
         }
         encrypted_batch->WriteMasterKey(nMasterKeyMaxID, kMasterKey);
+
+        bool dilithium_plaintext = false;
+        for (const auto& spk_man_pair : m_spk_managers) {
+            if (auto* desc = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man_pair.second.get())) {
+                LOCK(desc->cs_desc_man);
+                if (desc->HasPlaintextDilithiumKeys()) dilithium_plaintext = true;
+            }
+        }
 
         for (const auto& spk_man_pair : m_spk_managers) {
             auto spk_man = spk_man_pair.second.get();
@@ -888,6 +932,16 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
                 // die and let the user reload the unencrypted wallet.
                 assert(false);
             }
+        }
+
+        if (dilithium_plaintext) {
+            if (!encrypted_batch->WriteDilithiumScrubPending()) {
+                encrypted_batch->TxnAbort();
+                delete encrypted_batch;
+                encrypted_batch = nullptr;
+                assert(false);
+            }
+            m_dilithium_scrub_pending = true;
         }
 
         // Encryption was introduced in version 0.4.0
@@ -905,7 +959,10 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
         encrypted_batch = nullptr;
 
         Lock();
-        Unlock(strWalletPassphrase);
+        if (!Unlock(strWalletPassphrase)) {
+            WalletLogPrintf("ERROR: wallet encryption was committed, but Dilithium database cleanup did not finish. The wallet remains locked.\n");
+            return false;
+        }
 
         // If we are using descriptors, make new descriptors with a new seed
         if (IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) && !IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET)) {
@@ -922,13 +979,27 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
 
         // Need to completely rewrite the wallet file; if we don't, bdb might keep
         // bits of the unencrypted private key in slack space in the database file.
-        GetDatabase().Rewrite();
+        const bool rewrite_ok = RewriteWalletDatabase();
 
         // BDB seems to have a bad habit of writing old data into
         // slack space in .dat files; that is bad if the old data is
         // unencrypted private keys. So:
         GetDatabase().ReloadDbEnv();
 
+        for (auto& entry : map_dilithium_priv) {
+            if (!entry.second.empty()) {
+                memory_cleanse(entry.second.data(), entry.second.size());
+            }
+        }
+        map_dilithium_priv.clear();
+        if (!pq_private_key.empty()) {
+            memory_cleanse(pq_private_key.data(), pq_private_key.size());
+            pq_private_key.clear();
+        }
+        if (!rewrite_ok) {
+            WalletLogPrintf("ERROR: wallet database rewrite failed. A loaded wallet is not left without its exclusive database lock.\n");
+            return false;
+        }
     }
     NotifyStatusChanged(this);
 
@@ -1457,6 +1528,9 @@ void CWallet::RecursiveUpdateTxState(WalletBatch* batch, const uint256& tx_hash,
 
 void CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& state, bool update_tx, bool rescanning_old_block)
 {
+    // A closed database means RemoveWallet is pending. The chain state is
+    // rescanned from the stored best block when the wallet is loaded again.
+    if (!GetDatabase().IsOpen()) return;
     if (!AddToWalletIfInvolvingMe(ptx, state, update_tx, rescanning_old_block))
         return; // Not one of ours
 
@@ -2375,7 +2449,7 @@ bool SignPqWalletInputs(const CWallet& wallet, CMutableTransaction& tx, const st
                 }
             }
         }
-        if (!found) {
+        if (!found && !(wallet.IsCrypted() && wallet.IsLocked())) {
             const auto priv_it = wallet.map_dilithium_priv.find(keyid);
             const auto pub_it = wallet.map_dilithium_pub.find(keyid);
             if (priv_it != wallet.map_dilithium_priv.end() && pub_it != wallet.map_dilithium_pub.end()) {
@@ -2445,6 +2519,7 @@ bool SignPqWalletInputs(const CWallet& wallet, CMutableTransaction& tx, const st
 }
 
 bool CWallet::LoadPQPrivateKey(PQPrivateKey& key_out) const {
+    if (IsCrypted() && IsLocked()) return false;
     if (pq_private_key.empty()) return false;
     key_out = PQPrivateKey(pq_private_key);
     return true;
@@ -2612,12 +2687,24 @@ DBErrors CWallet::LoadWallet()
     DBErrors nLoadWalletRet = WalletBatch(GetDatabase()).LoadWallet(this);
     if (nLoadWalletRet == DBErrors::NEED_REWRITE)
     {
-        if (GetDatabase().Rewrite("\x04pool"))
+        if (RewriteWalletDatabase())
         {
             for (const auto& spk_man_pair : m_spk_managers) {
                 spk_man_pair.second->RewriteDB();
             }
         }
+    }
+
+    if (m_dilithium_scrub_pending) {
+        WalletLogPrintf("Dilithium database cleanup was interrupted. Retrying.\n");
+        if (!FinishDilithiumDatabaseScrub()) {
+            WalletLogPrintf("ERROR: Dilithium database cleanup is still incomplete. walletpassphrase will retry it and will not report success until the database file is rewritten.\n");
+        }
+    }
+
+    if (!GetDatabase().IsOpen()) {
+        WalletLogPrintf("ERROR: wallet database connection closed during load\n");
+        return DBErrors::LOAD_FAIL;
     }
 
     if (m_spk_managers.empty()) {
@@ -2886,8 +2973,10 @@ util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, c
                 return util::Error{_("Error: Script pubkey manager is not a descriptor manager")};
             }
             if (!desc_spk_man->AddDilithiumKeyPubKey(keyid, privkey_bytes, pubkey_bytes)) {
+                memory_cleanse(privkey_bytes.data(), privkey_bytes.size());
                 return util::Error{_("Error: Failed to add Dilithium key to descriptor wallet")};
             }
+            memory_cleanse(privkey_bytes.data(), privkey_bytes.size());
             // Also populate map_dilithium_pub for compatibility and immediate access
             map_dilithium_pub[keyid] = pubkey_bytes;
         } else {
@@ -3391,6 +3480,7 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
     // TODO: Can't use std::make_shared because we need a custom deleter but
     // should be possible to use std::allocate_shared.
     std::shared_ptr<CWallet> walletInstance(new CWallet(chain, name, std::move(database)), FlushAndDeleteWallet);
+    walletInstance->m_context = &context;
     walletInstance->m_keypool_size = std::max(args.GetIntArg("-keypool", DEFAULT_KEYPOOL_SIZE), int64_t{1});
     walletInstance->m_notify_tx_changed_script = args.GetArg("-walletnotify", "");
 
@@ -3860,6 +3950,29 @@ void CWallet::postInitProcess()
     WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
 }
 
+void CWallet::UnloadIfDatabaseClosed()
+{
+    if (GetDatabase().IsOpen()) return;
+    if (m_unload_scheduled.exchange(true)) return;
+    WalletLogPrintf("ERROR: database connection is closed; unloading wallet\n");
+    if (!m_context || !m_context->scheduler) return;
+    WalletContext* context = m_context;
+    const std::string name = GetName();
+    context->scheduler->scheduleFromNow([context, name] {
+        std::shared_ptr<CWallet> wallet = GetWallet(*context, name);
+        if (!wallet) return;
+        std::vector<bilingual_str> warnings;
+        RemoveWallet(*context, wallet, /*load_on_start=*/std::nullopt, warnings);
+    }, std::chrono::milliseconds{0});
+}
+
+bool CWallet::RewriteWalletDatabase()
+{
+    const bool ok = GetDatabase().Rewrite();
+    UnloadIfDatabaseClosed();
+    return ok;
+}
+
 bool CWallet::BackupWallet(const std::string& strDest) const
 {
   //  if (m_chain) {
@@ -3953,16 +4066,125 @@ bool CWallet::Lock()
     return true;
 }
 
+bool CWallet::FinishDilithiumDatabaseScrub()
+{
+    AssertLockHeld(cs_wallet);
+    // Rewrites the database through SQLite. The connection stays in exclusive
+    // locking mode, and SQLite truncates its own rollback journal.
+    // This does not erase SSD blocks, older backups, or external snapshots.
+    if (!RewriteWalletDatabase()) {
+        WalletLogPrintf("ERROR: Dilithium database cleanup failed\n");
+        return false;
+    }
+    WalletBatch batch(GetDatabase());
+    if (!batch.EraseDilithiumScrubPending()) {
+        WalletLogPrintf("ERROR: could not clear the Dilithium cleanup marker\n");
+        return false;
+    }
+    m_dilithium_scrub_pending = false;
+    return true;
+}
+
+bool CWallet::MigratePlaintextDilithiumKeys()
+{
+    AssertLockHeld(cs_wallet);
+    bool any = false;
+    for (const auto& spk_man_pair : m_spk_managers) {
+        if (auto* desc = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man_pair.second.get())) {
+            LOCK(desc->cs_desc_man);
+            if (desc->HasPlaintextDilithiumKeys()) any = true;
+        }
+    }
+    if (!any && map_dilithium_priv.empty() && !m_dilithium_scrub_pending) {
+        return true;
+    }
+    // Keys that live only in map_dilithium_priv cannot be encrypted here.
+    for (const auto& entry : map_dilithium_priv) {
+        bool housed = false;
+        for (ScriptPubKeyMan* spkm : GetAllScriptPubKeyMans()) {
+            if (auto* desc = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm)) {
+                if (desc->HaveDilithiumKey(entry.first)) {
+                    housed = true;
+                    break;
+                }
+            }
+        }
+        if (!housed) {
+            WalletLogPrintf("ERROR: plaintext Dilithium key %s is not in a descriptor manager; migration aborted\n", HexStr(entry.first));
+            return false;
+        }
+    }
+
+    if (any || !map_dilithium_priv.empty()) {
+        WalletBatch batch(GetDatabase());
+        if (!batch.TxnBegin()) {
+            WalletLogPrintf("ERROR: cannot begin Dilithium key migration\n");
+            return false;
+        }
+        for (const auto& spk_man_pair : m_spk_managers) {
+            if (auto* desc = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man_pair.second.get())) {
+                LOCK(desc->cs_desc_man);
+                if (!desc->EncryptPlaintextDilithiumKeys(vMasterKey, batch, /*wipe_plaintext=*/false)) {
+                    batch.TxnAbort();
+                    WalletLogPrintf("ERROR: Dilithium key migration failed; plaintext keys retained\n");
+                    return false;
+                }
+            }
+        }
+        // The marker is committed together with the plaintext deletion. A
+        // crash after this commit is resumed on the next load or unlock.
+        if (!batch.WriteDilithiumScrubPending()) {
+            batch.TxnAbort();
+            WalletLogPrintf("ERROR: could not record Dilithium database cleanup; plaintext keys retained\n");
+            return false;
+        }
+        if (!batch.TxnCommit()) {
+            batch.TxnAbort();
+            WalletLogPrintf("ERROR: Dilithium key migration commit failed; plaintext keys retained\n");
+            return false;
+        }
+        m_dilithium_scrub_pending = true;
+        for (const auto& spk_man_pair : m_spk_managers) {
+            if (auto* desc = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man_pair.second.get())) {
+                LOCK(desc->cs_desc_man);
+                desc->WipePlaintextDilithiumKeys();
+            }
+        }
+        for (auto& entry : map_dilithium_priv) {
+            if (!entry.second.empty()) memory_cleanse(entry.second.data(), entry.second.size());
+        }
+        map_dilithium_priv.clear();
+    }
+    if (!FinishDilithiumDatabaseScrub()) {
+        WalletLogPrintf("ERROR: Dilithium plaintext removal from the database file did not finish. The wallet stays locked and the next unlock will retry.\n");
+        return false;
+    }
+    return true;
+}
+
 bool CWallet::Unlock(const CKeyingMaterial& vMasterKeyIn)
 {
     {
         LOCK(cs_wallet);
         for (const auto& spk_man_pair : m_spk_managers) {
             if (!spk_man_pair.second->CheckDecryptionKey(vMasterKeyIn)) {
+                m_unlock_status = WalletUnlockStatus::BAD_PASSPHRASE;
                 return false;
             }
         }
         vMasterKey = vMasterKeyIn;
+        if (!MigratePlaintextDilithiumKeys()) {
+            // The passphrase was accepted. Drop it so a failed migration or an
+            // unfinished database cleanup is not reported as an unlocked wallet.
+            m_unlock_status = WalletUnlockStatus::MIGRATION_FAILED;
+            if (!vMasterKey.empty()) {
+                memory_cleanse(vMasterKey.data(), vMasterKey.size() * sizeof(decltype(vMasterKey)::value_type));
+                vMasterKey.clear();
+            }
+            NotifyStatusChanged(this);
+            return false;
+        }
+        m_unlock_status = WalletUnlockStatus::OK;
     }
     NotifyStatusChanged(this);
     return true;
@@ -4861,9 +5083,12 @@ util::Result<MigrationResult> MigrateLegacyToDescriptor(std::shared_ptr<CWallet>
     bool success = false;
 
     // Unlock the wallet if needed
-    if (local_wallet->IsLocked() && !local_wallet->Unlock(passphrase)) {
+        if (local_wallet->IsLocked() && !local_wallet->Unlock(passphrase)) {
         if (was_loaded) {
             reload_wallet(local_wallet);
+        }
+        if (local_wallet->GetUnlockStatus() == WalletUnlockStatus::MIGRATION_FAILED) {
+            return util::Error{Untranslated("Error: The wallet passphrase was accepted, but Dilithium key migration or database cleanup did not finish.")};
         }
         if (passphrase.find('\0') == std::string::npos) {
             return util::Error{Untranslated("Error: Wallet decryption failed, the wallet passphrase was not provided or was incorrect.")};

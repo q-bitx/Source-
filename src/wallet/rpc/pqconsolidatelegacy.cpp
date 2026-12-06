@@ -121,7 +121,7 @@ static bool LoadDilithiumKeys(CWallet& wallet, const CKeyID& keyid,
             }
         }
     }
-    if (wallet.map_dilithium_priv.count(keyid) > 0) {
+    if (!wallet.IsLocked() && wallet.map_dilithium_priv.count(keyid) > 0) {
         privkeyBytes = wallet.map_dilithium_priv[keyid];
         if (wallet.map_dilithium_pub.count(keyid) > 0) {
             pubkeyBytes = wallet.map_dilithium_pub[keyid];
@@ -339,6 +339,7 @@ RPCHelpMan pqconsolidatelegacy()
             const CScript from_spk = GetScriptForDestination(from_dest);
 
             const CKeyID keyid{CKeyID(uint160(*from_pkhash))};
+            EnsureWalletIsUnlocked(*wallet);
             std::vector<unsigned char> privkey_bytes;
             std::vector<unsigned char> pubkey_bytes;
             if (!LoadDilithiumKeys(*wallet, keyid, privkey_bytes, pubkey_bytes)) {
