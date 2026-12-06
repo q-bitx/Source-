@@ -45,6 +45,22 @@ def read_main(path):
         con.close()
 
 
+def assert_no_unlinked_sqlite_files(node):
+    # SQLite must still own any rollback journal or WAL. An unlinked journal
+    # inode is the crash-atomicity failure: the next transaction cannot be
+    # rolled back after the process is killed.
+    fd_dir = Path(f"/proc/{node.process.pid}/fd")
+    if not fd_dir.is_dir():
+        return
+    for fd in fd_dir.iterdir():
+        try:
+            target = str(fd.readlink())
+        except OSError:
+            continue
+        if "(deleted)" in target and ("-journal" in target or target.endswith("-wal") or "-wal " in target):
+            raise AssertionError("SQLite journal was unlinked while the connection is open: " + target)
+
+
 def wallet_files(directory):
     directory = Path(directory)
     names = ("wallet.dat", "wallet.dat-journal", "wallet.dat-wal")
@@ -190,6 +206,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
 
         # 10. encryptwallet of an existing wallet with Dilithium keys.
         liz.encryptwallet(PASSPHRASE)
+        assert_no_unlinked_sqlite_files(node)
         assert_equal(liz.getwalletinfo()["unlocked_until"], 0)
         self.log.info("PASS 10 encryptwallet")
 
@@ -407,6 +424,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
             node.loadwallet(name)
             wallet = node.get_wallet_rpc(name)
             wallet.encryptwallet(f"{name}-pass")
+            assert_no_unlinked_sqlite_files(node)
             wallet.unloadwallet()
             self.insert_rows(wallet_path, {"rows": aliases})
             node.loadwallet(name)
@@ -469,6 +487,7 @@ class DilithiumEncryptionTest(BitcoinTestFramework):
         node.loadwallet("walprobe")
         probe = node.get_wallet_rpc("walprobe")
         probe.encryptwallet("wal-pass")
+        assert_no_unlinked_sqlite_files(node)
         assert_no_secret_material(wallet_files(wallet_path.parent), secrets)
         backup_parent = Path(node.datadir_path) / "wal-backup"
         backed = probe.backupwallet(str(backup_parent))

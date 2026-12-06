@@ -421,34 +421,6 @@ if (ret != SQLITE_OK) {
     }
 }
 
-static bool DiscardRollbackJournal(const fs::path& path)
-{
-    std::error_code ec;
-    if (!fs::exists(path, ec) || ec) return !ec;
-    const auto size = fs::file_size(path, ec);
-    if (ec) return false;
-    if (size > 0) {
-        FILE* fp = fsbridge::fopen(path, "r+b");
-        if (!fp) return false;
-        std::vector<unsigned char> zeros(4096, 0);
-        uint64_t left = size;
-        bool ok = true;
-        while (left > 0) {
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(left, zeros.size()));
-            if (fwrite(zeros.data(), 1, n, fp) != n) {
-                ok = false;
-                break;
-            }
-            left -= n;
-        }
-        if (ok && fflush(fp) != 0) ok = false;
-        fclose(fp);
-        if (!ok) return false;
-    }
-    fs::remove(path, ec);
-    return !fs::exists(path);
-}
-
 static bool WalIsTruncated(const fs::path& path)
 {
     std::error_code ec;
@@ -464,10 +436,17 @@ bool SQLiteDatabase::Rewrite(const char* skip)
 {
     (void)skip;
     if (!m_db) return false;
+    if (HasActiveTxn()) {
+        LogPrintf("ERROR: wallet rewrite requested while a transaction is open\n");
+        return false;
+    }
     // secure_delete makes VACUUM overwrite deleted pages. A WAL checkpoint
     // with TRUNCATE drops pages that VACUUM does not remove from the WAL.
-    // This rewrites the open database, its rollback journal, and its WAL.
-    // It does not erase SSD blocks, older backups, or external snapshots.
+    // Exclusive locking keeps the rollback journal open. SQLite deletes that
+    // journal itself when the connection commits in NORMAL locking mode, then
+    // the exclusive lock is taken again. The journal and WAL are never opened,
+    // overwritten, or unlinked from outside SQLite.
+    // This does not erase SSD blocks, older backups, or external snapshots.
     int ret = sqlite3_exec(m_db, "PRAGMA secure_delete = ON", nullptr, nullptr, nullptr);
     if (ret != SQLITE_OK) {
         LogPrintf("ERROR: wallet secure_delete failed: %s\n", sqlite3_errmsg(m_db));
@@ -483,6 +462,14 @@ bool SQLiteDatabase::Rewrite(const char* skip)
         }
         return true;
     };
+    auto exec_sql = [&](const char* sql) {
+        const int rc = sqlite3_exec(m_db, sql, nullptr, nullptr, nullptr);
+        if (rc != SQLITE_OK) {
+            LogPrintf("ERROR: wallet rewrite step failed (%s): %s\n", sql, sqlite3_errmsg(m_db));
+            return false;
+        }
+        return true;
+    };
     if (!checkpoint()) return false;
     ret = sqlite3_exec(m_db, "VACUUM", nullptr, nullptr, nullptr);
     if (ret != SQLITE_OK) {
@@ -490,11 +477,21 @@ bool SQLiteDatabase::Rewrite(const char* skip)
         return false;
     }
     if (!checkpoint()) return false;
-    const fs::path db_path{m_file_path};
-    if (!DiscardRollbackJournal(db_path.string() + "-journal")) {
-        LogPrintf("ERROR: wallet rollback journal could not be discarded\n");
+    // Release the exclusive lock. The following commit is what makes SQLite
+    // delete the rollback journal through the handle it already owns.
+    if (!exec_sql("PRAGMA locking_mode = NORMAL")) return false;
+    if (!exec_sql("BEGIN IMMEDIATE")) return false;
+    if (!exec_sql("COMMIT")) {
+        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
         return false;
     }
+    if (!exec_sql("PRAGMA locking_mode = EXCLUSIVE")) return false;
+    if (!exec_sql("BEGIN EXCLUSIVE")) return false;
+    if (!exec_sql("COMMIT")) {
+        sqlite3_exec(m_db, "ROLLBACK", nullptr, nullptr, nullptr);
+        return false;
+    }
+    const fs::path db_path{m_file_path};
     if (!WalIsTruncated(db_path.string() + "-wal")) return false;
     return true;
 }

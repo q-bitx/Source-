@@ -4032,7 +4032,8 @@ bool CWallet::Lock()
 bool CWallet::FinishDilithiumDatabaseScrub()
 {
     AssertLockHeld(cs_wallet);
-    // Rewrites the database file and truncates its journal and WAL.
+    // Rewrites the database through SQLite. SQLite retires its own journal
+    // when the exclusive lock is released and then acquired again.
     // This does not erase SSD blocks, older backups, or external snapshots.
     if (!GetDatabase().Rewrite()) {
         WalletLogPrintf("ERROR: Dilithium database cleanup failed\n");
