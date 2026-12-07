@@ -9,6 +9,7 @@ class SettingsManager;
 namespace QBitXEmbedded {
 
 QString defaultDataDir();
+void resetRpcCredentials();
 QString effectiveDatadir(const SettingsManager *settings);
 
 /// Appends -datadir=... -rpcuser=... -rpcpassword=... matching the embedded NodeManager node.

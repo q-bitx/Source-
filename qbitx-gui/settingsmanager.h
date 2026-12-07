@@ -29,6 +29,9 @@ public:
 
     QString datadir() const { return m_datadir; }
     void setDatadir(const QString &dir);
+    // Fixed for the current node session; edits to datadir apply after restart.
+    QString activeDatadir() const { return m_activeDatadir; }
+    void setActiveDatadir(const QString &dir) { m_activeDatadir = dir; }
 
     QString rpcuser() const { return m_rpcuser; }
     void setRpcuser(const QString &user);
@@ -59,6 +62,7 @@ private:
     QSettings m_settings;
     QString m_qbitxCliPath;
     QString m_datadir;
+    QString m_activeDatadir;
     QString m_rpcuser;
     QString m_rpcpassword;
     QString m_network;

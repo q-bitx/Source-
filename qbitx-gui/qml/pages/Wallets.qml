@@ -140,7 +140,7 @@ Page {
         QbxCard {
             Layout.fillWidth: true
             compact: true
-            title: "Loaded Wallets"
+            title: "Loaded wallets"
 
             ColumnLayout {
                 Layout.fillWidth: true
@@ -151,7 +151,7 @@ Page {
                     model: walletManager && walletManager.wallets ? walletManager.wallets : []
                     delegate: Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 44
+                        Layout.preferredHeight: 58
                         radius: QbxTheme.radiusSmall
                         color: Qt.rgba(QbxTheme.accent.r, QbxTheme.accent.g, QbxTheme.accent.b, 0.08)
                         border.color: QbxTheme.border
@@ -182,7 +182,7 @@ Page {
                             Text {
                                 text: walletManager.wallets.length === 1 ? "Active" : "Loaded"
                                 font.pixelSize: 11
-                                color: QbxTheme.accentGlow
+                                color: QbxTheme.success
                             }
                         }
                     }

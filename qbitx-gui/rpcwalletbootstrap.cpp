@@ -140,10 +140,24 @@ void RpcWalletBootstrap::begin()
     startPhase(Phase::RpcWait);
 }
 
+void RpcWalletBootstrap::reset()
+{
+    ++m_generation;
+    m_phase = Phase::Idle;
+    if (m_rpcReady)
+        appendLog(QStringLiteral("INFO"), QStringLiteral("Embedded node stopped; RPC readiness cleared."));
+    setRpcReady(false);
+    if (m_process->state() != QProcess::NotRunning) {
+        m_process->kill();
+        m_process->waitForFinished(1000);
+    }
+}
+
 void RpcWalletBootstrap::scheduleRpcRetry()
 {
-    QTimer::singleShot(1000, this, [this]() {
-        if (m_phase == Phase::RpcWait)
+    const auto generation = m_generation;
+    QTimer::singleShot(1000, this, [this, generation]() {
+        if (m_generation == generation && m_phase == Phase::RpcWait)
             startPhase(Phase::RpcWait);
     });
 }
@@ -171,9 +185,9 @@ void RpcWalletBootstrap::startPhase(Phase next)
     switch (m_phase) {
     case Phase::RpcWait: {
         ++m_rpcAttempts;
-        if (m_rpcAttempts > 60) {
+        if (!m_reindexing && m_rpcAttempts > 60) {
             const QString msg = QStringLiteral(
-                "Timed out waiting for node RPC (getblockchaininfo) after 60 seconds.");
+                "Timed out waiting for node RPC (getblockchaininfo) after 60 attempts.");
             appendLog(QStringLiteral("ERROR"), msg);
             emit rpcReadinessTimedOut(msg);
             m_phase = Phase::Idle;
@@ -181,10 +195,12 @@ void RpcWalletBootstrap::startPhase(Phase next)
             return;
         }
         if (m_rpcAttempts == 1 || m_rpcAttempts % 10 == 0) {
-            appendLog(QStringLiteral("INFO"),
-                      QStringLiteral("RPC probe attempt %1/60 (getblockchaininfo).").arg(m_rpcAttempts));
+            const QString message = m_reindexing
+                ? QStringLiteral("Waiting for Core during blockchain reindex (RPC probe %1).")
+                : QStringLiteral("RPC probe attempt %1/60 (getblockchaininfo).");
+            appendLog(QStringLiteral("INFO"), message.arg(m_rpcAttempts));
         }
-        args << QStringLiteral("getblockchaininfo");
+        args << QStringLiteral("-rpcclienttimeout=2") << QStringLiteral("getblockchaininfo");
         m_process->start(cli, args);
         return;
     }

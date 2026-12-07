@@ -344,7 +344,7 @@ void WalletManager::restoreWalletFromBackupFile(const QString &backupFilePath)
     if (info.fileName().compare(QStringLiteral("wallet.dat"), Qt::CaseInsensitive) == 0) {
         folderPath = info.absolutePath();
     } else {
-        const QString datadir = m_settings->datadir();
+        const QString datadir = QBitXEmbedded::effectiveDatadir(m_settings);
         if (datadir.isEmpty()) {
             setLastError("Data directory not configured.");
             return;
@@ -394,7 +394,7 @@ void WalletManager::setWalletBusy(bool busy)
 
 QString WalletManager::getWalletBasePath() const
 {
-    QString datadir = m_settings->datadir();
+    QString datadir = QBitXEmbedded::effectiveDatadir(m_settings);
     if (datadir.isEmpty()) {
         return QString();
     }
@@ -711,7 +711,7 @@ void WalletManager::exitWallet(bool deleteLocalCopy, const QString &walletName)
 
     if (deleteLocalCopy) {
         // Use the same datadir that CliBridge uses (from settings, no fallbacks)
-        QString datadir = m_settings->datadir();
+        QString datadir = QBitXEmbedded::effectiveDatadir(m_settings);
         if (datadir.isEmpty()) {
             setWalletBusy(false);
             emit errorOccurred("Data directory not configured");
@@ -1241,7 +1241,7 @@ QVariantMap WalletManager::importWalletDirectory(const QString &directoryPath)
     }
     
     // Use the same datadir that CliBridge uses (from settings, no fallbacks)
-    QString datadir = m_settings->datadir();
+    QString datadir = QBitXEmbedded::effectiveDatadir(m_settings);
     if (datadir.isEmpty()) {
         result["error"] = "Data directory not configured";
         setWalletBusy(false);
@@ -1334,7 +1334,7 @@ QString WalletManager::getWalletDatPath(const QString &walletName)
         return QString();
     }
     
-    QString datadir = m_settings->datadir();
+    QString datadir = QBitXEmbedded::effectiveDatadir(m_settings);
     if (datadir.isEmpty()) {
         return QString();
     }
@@ -1382,7 +1382,7 @@ QVariantMap WalletManager::backupWalletToFile(const QString &destinationPath, co
     // Get source wallet.dat path
     QString sourcePath = getWalletDatPath(name);
     if (sourcePath.isEmpty()) {
-        QString datadir = m_settings->datadir();
+        QString datadir = QBitXEmbedded::effectiveDatadir(m_settings);
         QString expectedPath = datadir.isEmpty()
             ? QString("<datadir>/wallets/%1/wallet.dat").arg(name)
             : (datadir + "/wallets/" + name + "/wallet.dat");

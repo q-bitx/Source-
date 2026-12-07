@@ -166,8 +166,6 @@ void CliBridge::executeCommand(const QStringList &command, const QString &method
             process->deleteLater();
             return;
         }
-        *handled = true;
-
         const QByteArray stdoutBytes = process->readAllStandardOutput();
         const QByteArray stderrBytes = process->readAllStandardError();
         const QString out = QString::fromUtf8(stdoutBytes.constData(), stdoutBytes.size()).trimmed();
@@ -280,7 +278,6 @@ void CliBridge::executeCommand(const QStringList &command, const QString &method
             return;
 
         timeoutTimer->stop();
-        *handled = true;
 
         const QString errMsg = QStringLiteral("Failed to start qbitx-cli (%1)\ncommand: %2")
                                    .arg(method, commandLogLine);

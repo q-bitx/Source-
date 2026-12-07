@@ -8,9 +8,10 @@ Page {
     id: logsPage
     background: Rectangle { color: "transparent" }
 
-    property bool atBottom: true
+    property bool atTop: true
 
     function refresh() {
+        Qt.callLater(scrollView.scrollToTop)
     }
 
     QbxPageLayout {
@@ -40,19 +41,22 @@ Page {
         QbxCard {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            title: "Application log"
+            title: "Application log · newest first"
 
             ScrollView {
                 id: scrollView
                 Layout.fillWidth: true
                 Layout.preferredHeight: 400
                 clip: true
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
                 TextArea {
                     id: logArea
+                    width: scrollView.availableWidth
                     readOnly: true
                     selectByMouse: true
-                    wrapMode: TextEdit.NoWrap
+                    wrapMode: TextEdit.WrapAnywhere
                     font.pixelSize: 12
                     font.family: "Consolas,Courier New,monospace"
                     color: QbxTheme.textPrimary
@@ -66,32 +70,28 @@ Page {
                     Connections {
                         target: logManager
                         function onLogTextChanged() {
-                            if (logsPage.atBottom)
-                                Qt.callLater(scrollView.scrollToBottom)
+                            if (logsPage.atTop)
+                                Qt.callLater(scrollView.scrollToTop)
                         }
                     }
                 }
 
                 Component.onCompleted: {
                     if (contentItem) {
-                        contentItem.contentYChanged.connect(updateAtBottom)
-                        contentItem.contentHeightChanged.connect(updateAtBottom)
+                        contentItem.contentYChanged.connect(updateAtTop)
+                        contentItem.contentHeightChanged.connect(updateAtTop)
                     }
                 }
 
-                function updateAtBottom() {
+                function updateAtTop() {
                     if (!contentItem) return
                     var fy = contentItem.contentY
-                    var fh = contentItem.contentHeight
-                    var vh = contentItem.height
-                    logsPage.atBottom = (fh <= vh) || (fy >= fh - vh - 2)
+                    logsPage.atTop = fy <= 2
                 }
 
-                function scrollToBottom() {
+                function scrollToTop() {
                     if (!contentItem) return
-                    contentItem.contentY = contentItem.contentHeight - contentItem.height
-                    if (contentItem.contentY < 0)
-                        contentItem.contentY = 0
+                    contentItem.contentY = 0
                 }
             }
         }

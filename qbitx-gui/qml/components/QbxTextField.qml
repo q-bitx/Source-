@@ -6,7 +6,7 @@ TextField {
     color: QbxTheme.textPrimary
     placeholderTextColor: QbxTheme.textMuted
     selectionColor: QbxTheme.accent
-    selectedTextColor: "#042028"
+    selectedTextColor: "#ffffff"
     font.pixelSize: 13
     implicitHeight: 38
     leftPadding: 12
@@ -17,5 +17,6 @@ TextField {
         color: QbxTheme.bgInput
         border.color: parent.activeFocus ? QbxTheme.accent : QbxTheme.border
         border.width: 1
+        Behavior on border.color { ColorAnimation { duration: 160 } }
     }
 }

@@ -1,10 +1,11 @@
 [Setup]
 AppName=QBitX Wallet
-AppVersion=0.4.0
+AppVersion=0.4.2
 DefaultDirName={autopf}\QBitX Wallet
 DefaultGroupName=QBitX Wallet
-OutputDir=dist
-OutputBaseFilename=QBitX-Wallet-Setup-0.4.0
+DisableDirPage=no
+OutputDir=..\..
+OutputBaseFilename=QBitX-Wallet-Setup-0.4.2
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -19,7 +20,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"
 
 [Files]
-Source: "..\dist\bundle\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\portable\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\assets\qbitx_wallet_icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -29,9 +30,6 @@ Name: "{autodesktop}\QBitX Wallet"; Filename: "{app}\qbitx-gui.exe"; WorkingDir:
 [UninstallRun]
 Filename: "taskkill"; Parameters: "/F /IM qbitx-gui.exe"; Flags: runhidden; RunOnceId: "KillQBitXGui"
 Filename: "taskkill"; Parameters: "/F /IM qbitx.exe"; Flags: runhidden; RunOnceId: "KillQBitXNode"
-
-[UninstallDelete]
-Type: filesandordirs; Name: "{app}"
 
 [Run]
 Filename: "{app}\qbitx-gui.exe"; Description: "Launch QBitX Wallet"; Flags: nowait postinstall skipifsilent

@@ -16,6 +16,7 @@ echo "Configuring MinGW build in $BUILD_DIR"
 cmake -S "$PROJECT_ROOT" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$PROJECT_ROOT/cmake/toolchain-mingw64.cmake" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DQT_TARGET_PATH="$QT_MINGW" \
   -DQt6_DIR="$QT_MINGW/lib/cmake/Qt6" \
   -DQT_HOST_PATH="$QT_HOST" \
   -DQBITX_GUI_DISABLE_VULKAN=ON
@@ -24,7 +25,7 @@ echo "Building..."
 cmake --build "$BUILD_DIR" -j"$(nproc)"
 
 echo "Checking for host header leakage (should be empty):"
-if ninja -C "$BUILD_DIR" -t commands 2>/dev/null | grep -F "/usr/include" || true; then
+if ninja -C "$BUILD_DIR" -t commands 2>/dev/null | grep -F "/usr/include"; then
   echo "WARNING: Some commands still reference /usr/include"
 else
   echo "OK: no /usr/include in compile commands"

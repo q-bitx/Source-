@@ -34,6 +34,7 @@ Page {
     }
 
     function syncStatusText() {
+        if (nodeManager.reindexing) return "Reindexing Blockchain"
         if (!cliAvailable) return "Configure settings"
         if (!hasBlockchainInfo) return "—"
         if (blockchainInfo.initialblockdownload === false) return "Synced"
@@ -117,13 +118,53 @@ Page {
         }
 
         StatusPanel {
-            message: !cliAvailable ? "Configure qbitx-cli in Settings or set QBITX_CLI_PATH" : ""
+            message: nodeManager.reindexing ? nodeManager.reindexProgress
+                    : !cliAvailable ? "Configure qbitx-cli in Settings or set QBITX_CLI_PATH" : ""
             panelType: "warning"
         }
 
         StatusPanel {
-            message: lastError !== "" ? ("Error: " + lastError) : ""
+            message: !nodeManager.reindexing && lastError !== "" ? ("Error: " + lastError) : ""
             panelType: "error"
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 154
+            radius: QbxTheme.radiusLarge
+            border.color: "#31537f"
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0; color: "#1c3a64" }
+                GradientStop { position: 1; color: "#16263e" }
+            }
+            ColumnLayout {
+                anchors.fill: parent; anchors.margins: 24; spacing: 12
+                Text { text: "NETWORK OVERVIEW"; color: "#a5c6f7"; font.pixelSize: 10; font.letterSpacing: 1.8 }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 32
+                    ColumnLayout {
+                        Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 4
+                        Text { text: hasBlockchainInfo ? Number(blockchainInfo.blocks || 0).toLocaleString(Qt.locale(), 'f', 0) : "—"; color: QbxTheme.textPrimary; font.pixelSize: 32; font.weight: Font.DemiBold; font.letterSpacing: -0.8 }
+                        Text { text: "Block height"; color: QbxTheme.textSecondary; font.pixelSize: 12 }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 8
+                        Text { text: syncStatusText(); Accessible.role: Accessible.StaticText; Accessible.name: text; color: QbxTheme.textPrimary; font.pixelSize: 18; font.weight: Font.Medium }
+                        Rectangle {
+                            Layout.fillWidth: true; Layout.maximumWidth: 260
+                            height: 4; radius: 2; color: "#304563"
+                            Rectangle {
+                                height: parent.height; radius: 2; color: QbxTheme.accentGlow
+                                width: parent.width * (hasBlockchainInfo ? (blockchainInfo.initialblockdownload === false ? 1 : Math.min(1, (blockchainInfo.blocks || 0) / Math.max(1, blockchainInfo.headers || 1))) : 0)
+                                Behavior on width { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
+                            }
+                        }
+                        Text { text: "Blockchain synchronization"; color: QbxTheme.textSecondary; font.pixelSize: 12 }
+                    }
+                }
+            }
         }
 
         RowLayout {

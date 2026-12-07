@@ -3,6 +3,7 @@
 
 #include <QDir>
 #include <QStandardPaths>
+#include <QUuid>
 
 namespace QBitXEmbedded {
 
@@ -11,9 +12,15 @@ static QString embeddedRpcUser()
     return QStringLiteral("qbx");
 }
 
-static QString embeddedRpcPassword()
+static QString &embeddedRpcPassword()
 {
-    return QStringLiteral("qbx_local_wallet");
+    static QString password = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    return password;
+}
+
+void resetRpcCredentials()
+{
+    embeddedRpcPassword() = QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
 
 QString defaultDataDir()
@@ -35,6 +42,9 @@ QString effectiveDatadir(const SettingsManager *settings)
 {
     if (!settings)
         return defaultDataDir();
+    const QString active = settings->activeDatadir();
+    if (!active.isEmpty())
+        return active;
     const QString d = settings->datadir().trimmed();
     if (d.isEmpty())
         return defaultDataDir();

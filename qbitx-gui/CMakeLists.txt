@@ -23,6 +23,7 @@ endif()
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml Widgets Network)
 qt_add_executable(qbitx-gui
     main.cpp
+    windowstyle.h
     settingsmanager.h
     settingsmanager.cpp
     clibridge.h

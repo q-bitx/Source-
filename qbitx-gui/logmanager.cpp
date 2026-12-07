@@ -97,7 +97,11 @@ void LogManager::flushUiUpdate()
 {
     if (!m_logTextDirty)
         return;
-    m_logText = m_lines.join("\n");
+    QStringList newestFirst;
+    newestFirst.reserve(m_lines.size());
+    for (auto it = m_lines.crbegin(); it != m_lines.crend(); ++it)
+        newestFirst.append(*it);
+    m_logText = newestFirst.join("\n");
     m_logTextDirty = false;
     emit logTextChanged();
 }

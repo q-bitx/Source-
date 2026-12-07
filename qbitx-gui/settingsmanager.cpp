@@ -8,7 +8,7 @@
 
 SettingsManager::SettingsManager(QObject *parent)
     : QObject(parent)
-    , m_settings("qbitx", "qbitx-gui")
+    , m_settings(QSettings::defaultFormat(), QSettings::UserScope, "qbitx", "qbitx-gui")
 {
     loadSettings();
 }
@@ -37,6 +37,7 @@ void SettingsManager::setDatadir(const QString &dir)
     if (m_datadir != dir) {
         m_datadir = dir;
         m_settings.setValue("datadir", dir);
+        m_settings.sync();
         emit datadirChanged();
     }
 }
@@ -98,6 +99,8 @@ QString SettingsManager::effectiveQbitxCliPath() const
     QString path;
     if (!env.isEmpty())
         path = QString::fromUtf8(env).trimmed();
+    if (path.isEmpty() && m_useAutoDetectCli)
+        path = discoverQbitxCliExecutable();
     if (path.isEmpty())
         path = m_qbitxCliPath;
     if (path.isEmpty())

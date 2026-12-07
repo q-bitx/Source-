@@ -14,14 +14,14 @@ Rectangle {
     property string panelType: "info"   // "error" | "info" | "warning"
 
     color: {
-        if (panelType === "error") return Qt.rgba(QbxTheme.error.r, QbxTheme.error.g, QbxTheme.error.b, 0.12)
-        if (panelType === "warning") return Qt.rgba(QbxTheme.warning.r, QbxTheme.warning.g, QbxTheme.warning.b, 0.12)
-        return Qt.rgba(QbxTheme.info.r, QbxTheme.info.g, QbxTheme.info.b, 0.12)
+        if (panelType === "error") return Qt.rgba(QbxTheme.error.r, QbxTheme.error.g, QbxTheme.error.b, 0.07)
+        if (panelType === "warning") return Qt.rgba(QbxTheme.warning.r, QbxTheme.warning.g, QbxTheme.warning.b, 0.07)
+        return Qt.rgba(QbxTheme.info.r, QbxTheme.info.g, QbxTheme.info.b, 0.07)
     }
     border.color: {
-        if (panelType === "error") return Qt.rgba(QbxTheme.error.r, QbxTheme.error.g, QbxTheme.error.b, 0.45)
-        if (panelType === "warning") return Qt.rgba(QbxTheme.warning.r, QbxTheme.warning.g, QbxTheme.warning.b, 0.45)
-        return Qt.rgba(QbxTheme.info.r, QbxTheme.info.g, QbxTheme.info.b, 0.45)
+        if (panelType === "error") return Qt.rgba(QbxTheme.error.r, QbxTheme.error.g, QbxTheme.error.b, 0.22)
+        if (panelType === "warning") return Qt.rgba(QbxTheme.warning.r, QbxTheme.warning.g, QbxTheme.warning.b, 0.22)
+        return Qt.rgba(QbxTheme.info.r, QbxTheme.info.g, QbxTheme.info.b, 0.22)
     }
 
     implicitHeight: contentText.visible ? contentText.implicitHeight + 24 : 0

@@ -13,6 +13,30 @@ Page {
     property bool walletBusy: walletManager ? walletManager.walletBusy : false
     property bool hasWallet: walletManager && walletManager.wallets ? walletManager.wallets.length > 0 : false
     property string selectedWallet: ""
+    property string pendingHistoryTag: ""
+    property int historyRequestSerial: 0
+
+    onSelectedWalletChanged: {
+        transactions = []
+        pendingHistoryTag = ""
+        isLoading = false
+    }
+
+    Timer {
+        interval: 15000
+        repeat: true
+        running: historyPage.visible && !isLoading && !walletBusy
+                 && selectedWallet !== "" && rpcBootstrap && rpcBootstrap.rpcReady
+        onTriggered: refreshHistory()
+    }
+
+    Connections {
+        target: rpcBootstrap
+        function onRpcReadyChanged() {
+            if (rpcBootstrap && rpcBootstrap.rpcReady && historyPage.visible)
+                refreshHistory()
+        }
+    }
 
     function transactionTimestamp(tx) {
         if (!tx)
@@ -43,22 +67,35 @@ Page {
         isLoading = true
         if (errorLabel)
             errorLabel.text = ""
-        cliBridge.call("listtransactions", ["*", "50", "0", "true"], selectedWallet)
+        historyRequestSerial += 1
+        pendingHistoryTag = "history:" + selectedWallet + ":" + historyRequestSerial
+        // Read mapWallet via listsinceblock: restored wallets may have an old
+        // wtxOrdered index, so listtransactions can omit newly recorded sends.
+        cliBridge.callNamedWithTag("listsinceblock", {
+            "include_watchonly": true,
+            "include_removed": false
+        }, selectedWallet, pendingHistoryTag)
     }
 
     Connections {
         target: cliBridge
-        function onSuccess(result) {
+        function onSuccessWithTag(result, tag) {
+            if (pendingHistoryTag === "" || tag !== pendingHistoryTag)
+                return
+            pendingHistoryTag = ""
             isLoading = false
-            if (Array.isArray(result)) {
-                transactions = sortTransactionsNewestFirst(result)
+            if (result && Array.isArray(result.transactions)) {
+                transactions = sortTransactionsNewestFirst(result.transactions).slice(0, 50)
             } else {
                 transactions = []
             }
             if (errorLabel)
                 errorLabel.text = ""
         }
-        function onErrorOccurred(errorMessage) {
+        function onErrorOccurredWithTag(errorMessage, tag) {
+            if (pendingHistoryTag === "" || tag !== pendingHistoryTag)
+                return
+            pendingHistoryTag = ""
             isLoading = false
             if (errorLabel)
                 errorLabel.text = errorMessage
@@ -108,7 +145,7 @@ Page {
                 id: historyWalletCombo
                 Layout.preferredWidth: 280
                 model: walletManager ? walletManager.wallets : []
-                onActivated: {
+                onActivated: function(index) {
                     if (walletManager && walletManager.wallets && index >= 0 && index < walletManager.wallets.length) {
                         selectedWallet = walletManager.wallets[index]
                         refreshHistory()

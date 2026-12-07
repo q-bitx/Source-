@@ -23,6 +23,7 @@
 #include "rpcwalletbootstrap.h"
 #include "traymanager.h"
 #include "appinstance.h"
+#include "windowstyle.h"
 
 static bool debugInputEnabled()
 {
@@ -172,6 +173,8 @@ int main(int argc, char *argv[])
         qputenv("QT_QUICK_BACKEND", "software");
     }
 
+    // Customized controls require a style that supports custom backgrounds.
+    qputenv("QT_QUICK_CONTROLS_STYLE", "Basic");
     QApplication app(argc, argv);
     app.setApplicationName("qbitx-gui");
     app.setOrganizationName("qbitx");
@@ -217,6 +220,8 @@ int main(int argc, char *argv[])
     SettingsManager *settingsManager = new SettingsManager(&app);
 
     NodeManager *nodeManager = new NodeManager(&app);
+    nodeManager->setDataDir(settingsManager->datadir());
+    settingsManager->setActiveDatadir(nodeManager->dataDir());
     QObject::connect(nodeManager, &NodeManager::gracefulShutdownFinished, &app, [logManager]() {
         if (logManager)
             logManager->flushAll();
@@ -225,11 +230,8 @@ int main(int argc, char *argv[])
     QObject::connect(&app, &QGuiApplication::aboutToQuit, logManager, &LogManager::flushAll);
 
     TrayManager *trayManager = new TrayManager(&app);
-    if (!nodeManager->startNode()) {
-        qWarning() << "Embedded QBitX node did not start; CLI features may fail until qbitx is available.";
-    }
 
-    settingsManager->setDatadir(nodeManager->dataDir());
+
 
     qmlRegisterType<SettingsManager>("QBitX", 1, 0, "SettingsManager");
     qmlRegisterType<CliBridge>("QBitX", 1, 0, "CliBridge");
@@ -252,8 +254,16 @@ int main(int argc, char *argv[])
                      &WalletManager::refreshWallets);
     QObject::connect(rpcBootstrap, &RpcWalletBootstrap::rpcReadinessTimedOut, &app,
                      [](const QString &msg) { qWarning() << "RpcWalletBootstrap:" << msg; });
-    if (nodeManager->isRunning())
-        rpcBootstrap->begin();
+    QObject::connect(nodeManager, &NodeManager::nodeStarted, rpcBootstrap, &RpcWalletBootstrap::begin);
+    QObject::connect(nodeManager, &NodeManager::nodeStarting, rpcBootstrap, &RpcWalletBootstrap::reset);
+    QObject::connect(nodeManager, &NodeManager::nodeStopped, rpcBootstrap, &RpcWalletBootstrap::reset);
+    QObject::connect(nodeManager, &NodeManager::reindexChanged, rpcBootstrap, [nodeManager, rpcBootstrap]() {
+        rpcBootstrap->setReindexing(nodeManager->reindexing());
+    });
+    QObject::connect(rpcBootstrap, &RpcWalletBootstrap::rpcReadyChanged, nodeManager, [nodeManager, rpcBootstrap]() {
+        if (rpcBootstrap->rpcReady())
+            nodeManager->rpcBecameReady();
+    });
 
     // Context objects must outlive the engine: parent to app so they are never deleted during refresh/navigation.
     engine.rootContext()->setContextProperty("settingsManager", settingsManager);
@@ -283,10 +293,13 @@ int main(int argc, char *argv[])
         return -1;
     }
 
+    nodeManager->startNode();
+
     // Force root window to take focus so clicks work (fix for WSL/xcb/xwayland).
     QObject *root = engine.rootObjects().first();
     QWindow *win = qobject_cast<QWindow *>(root);
     if (win) {
+        applyWalletWindowStyle(win);
         trayManager->setMainWindow(win);
         appInstance.setMainWindow(win);
         win->raise();

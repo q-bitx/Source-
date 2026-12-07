@@ -16,15 +16,15 @@ RowLayout {
         text: root.label
         font.pixelSize: 13
         color: QbxTheme.textSecondary
-        Layout.preferredWidth: 160
-        Layout.maximumWidth: 160
+        Layout.preferredWidth: 125
+        Layout.maximumWidth: 125
         elide: Text.ElideRight
     }
 
     Text {
         text: root.value
         font.pixelSize: 14
-        font.weight: root.highlight ? Font.DemiBold : Font.Normal
+        font.weight: root.highlight ? Font.DemiBold : Font.Medium
         color: root.highlight ? QbxTheme.textPrimary : QbxTheme.textPrimary
         Layout.fillWidth: true
         wrapMode: Text.Wrap

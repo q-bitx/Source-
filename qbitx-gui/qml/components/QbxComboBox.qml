@@ -63,6 +63,7 @@ ComboBox {
         radius: QbxTheme.radiusSmall
         color: QbxTheme.bgInput
         border.color: comboRoot.activeFocus ? QbxTheme.accent : QbxTheme.border
+        Behavior on border.color { ColorAnimation { duration: 160 } }
         border.width: 1
     }
 

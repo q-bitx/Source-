@@ -21,6 +21,9 @@ endif()
 
 # Search only in sysroot (and Qt find root) for libs/includes/packages; never use host /usr
 set(CMAKE_FIND_ROOT_PATH "${MINGW_SYSROOT}")
+if(QT_TARGET_PATH)
+    list(APPEND CMAKE_FIND_ROOT_PATH "${QT_TARGET_PATH}")
+endif()
 # Programs (moc, rcc, uic): use host — pass QT_HOST_PATH when configuring
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)

@@ -20,6 +20,8 @@ public:
 
     /// Starts non-blocking RPC polling (1s interval, 60s max), then wallet autoload.
     void begin();
+    void reset();
+    void setReindexing(bool active) { m_reindexing = active; }
 
 signals:
     void rpcReadyChanged();
@@ -51,6 +53,8 @@ private:
     QProcess *m_process;
     Phase m_phase;
     int m_rpcAttempts;
+    unsigned m_generation{0};
+    bool m_reindexing{false};
     QStringList m_dirWallets;
     QStringList m_loadedWallets;
     QStringList m_pendingLoads;

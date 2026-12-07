@@ -16,6 +16,8 @@ Page {
     property string selectedWallet: ""
     property string resultLog: ""
     property string lastCmdLine: ""
+    signal transactionSent(string wallet)
+
     property bool pendingSend: false
     property string pendingSendTag: ""
     property string fromBalanceText: ""
@@ -49,7 +51,7 @@ Page {
         if (isNaN(c)) c = 0
         if (isNaN(u)) u = 0
         if (isNaN(im)) im = 0
-        return c + u + im
+        return c
     }
 
     function shortAddress(addr) {
@@ -212,7 +214,7 @@ Page {
         var addr = getFromAddress()
         if (!addr || addr === "") {
             fromBalanceText = fundedFromAddresses.length === 0 && selectedWallet !== "" && !isLoadingBalances
-                    ? "No funded addresses found for this wallet."
+                    ? "No confirmed funds available. Check History for pending transactions."
                     : "Select a from address"
             return
         }
@@ -223,7 +225,7 @@ Page {
                 var u = (b.unconfirmed !== undefined) ? b.unconfirmed : 0
                 var im = (b.immature !== undefined) ? b.immature : 0
                 var t = c + u + im
-                fromBalanceText = "Confirmed " + formatQbx(c) + " · Unconfirmed " + formatQbx(u) + " · Total " + formatQbx(t) + " QBX"
+                fromBalanceText = "Available (confirmed) " + formatQbx(c) + " · Unconfirmed " + formatQbx(u) + " · Total " + formatQbx(t) + " QBX"
                 return
             }
         }
@@ -253,7 +255,7 @@ Page {
 
         cliBridge.callNamedWithTag("getaddressbalances", {
             "minconf": 1,
-            "include_unsafe": true
+            "include_unsafe": false
         }, selectedWallet, "sendbal:" + selectedWallet)
     }
 
@@ -373,6 +375,33 @@ Page {
         return lines[0] ? lines[0].trim() : errorMessage
     }
 
+    function sendResultText(result) {
+        var txids = []
+        if (typeof result === "string")
+            txids = [result]
+        else if (result && typeof result === "object") {
+            if (Array.isArray(result.txids))
+                txids = result.txids
+            else if (result.txid !== undefined)
+                txids = [result.txid]
+        }
+        if (txids.length === 0)
+            return ""
+        for (var i = 0; i < txids.length; i++) {
+            if (typeof txids[i] !== "string" || !/^[0-9a-fA-F]{64}$/.test(txids[i]))
+                return ""
+        }
+        var summary = "SUCCESS\nBroadcast " + txids.length + (txids.length === 1 ? " transaction." : " transactions.")
+                    + " Waiting for confirmations."
+        if (result && typeof result === "object") {
+            if (result.total_sent !== undefined)
+                summary += "\nSent: " + formatQbx(result.total_sent) + " QBX"
+            if (result.total_fee !== undefined)
+                summary += "\nFee: " + formatQbx(result.total_fee) + " QBX"
+        }
+        return summary + (txids.length === 1 ? "\nTXID:\n" : "\nTXIDs:\n") + txids.join("\n")
+    }
+
     function resetSendingState() {
         pendingSend = false
         pendingSendTag = ""
@@ -380,6 +409,8 @@ Page {
     }
 
     function sendTransaction() {
+        if (isSending || pendingSend || isLoadingBalances)
+            return
         if (!settingsManager || settingsManager.qbitxCliPath === "")
             return
         var fromAddr = getFromAddress()
@@ -407,7 +438,7 @@ Page {
         var normalizedAmount = normalizedAmountText()
         lastCmdLine = "qbitx-cli -rpcwallet=" + selectedWallet + " pqsendtoaddress \"" + fromAddr + "\" \"" + toAddr + "\" " + normalizedAmount + " " + feeMode
         resultLog = "Sending transaction…"
-        pendingSendTag = "pqsend:" + selectedWallet
+        pendingSendTag = "pqsend:" + selectedWallet + ":" + Date.now()
         pendingSend = true
         isSending = true
         cliBridge.callWithTag("pqsendtoaddress", [fromAddr, toAddr, normalizedAmount, feeMode], selectedWallet, pendingSendTag)
@@ -441,30 +472,18 @@ Page {
 
     Connections {
         target: cliBridge
-        function onSuccess(result) {
-            if (!(pendingSend || isSending))
-                return
-            resetSendingState()
-            var txid = ""
-            if (typeof result === "string")
-                txid = result
-            else if (result && typeof result === "object" && result.txid !== undefined)
-                txid = result.txid
-            else
-                txid = (result && result.txid) ? result.txid : JSON.stringify(result)
-            resultLog = "SUCCESS\nTXID:\n" + txid
-        }
         function onSuccessWithTag(result, tag) {
             if (tag === pendingSendTag && (pendingSend || isSending)) {
                 resetSendingState()
-                var txid = ""
-                if (typeof result === "string")
-                    txid = result
-                else if (result && typeof result === "object" && result.txid !== undefined)
-                    txid = result.txid
-                else
-                    txid = (result && result.txid) ? result.txid : JSON.stringify(result)
-                resultLog = "SUCCESS\nTXID:\n" + txid
+                var summary = sendResultText(result)
+                if (summary === "") {
+                    resultLog = "ERROR\nSend status unknown: unexpected response. Check transaction history before retrying."
+                } else {
+                    resultLog = summary
+                    amountField.text = ""
+                    transactionSent(selectedWallet)
+                }
+                loadAddressBalances()
                 return
             }
             if (selectedWallet === "")
@@ -482,16 +501,12 @@ Page {
                 return
             }
         }
-        function onErrorOccurred(errorMessage) {
-            if (!(pendingSend || isSending))
-                return
-            resetSendingState()
-            resultLog = "ERROR\n" + simplifyCliError(errorMessage)
-        }
         function onErrorOccurredWithTag(errorMessage, tag) {
             if (tag === pendingSendTag && (pendingSend || isSending)) {
                 resetSendingState()
                 resultLog = "ERROR\n" + simplifyCliError(errorMessage)
+                          + "\nCheck transaction history before retrying; a batch may have been partially broadcast."
+                loadAddressBalances()
                 return
             }
             if (selectedWallet === "")
@@ -506,7 +521,8 @@ Page {
                 _balListResult = { by_address: [] }
                 _balDone = true
                 fromBalanceError = true
-                resultLog = "ERROR (balance load): " + errorMessage
+                if (resultLog === "")
+                    resultLog = "ERROR (balance load): " + errorMessage
                 tryApplyMergedAddresses()
                 updateFromBalanceText()
             }
@@ -623,11 +639,12 @@ Page {
                     }
                     QbxComboBox {
                         id: sendWalletCombo
+                        enabled: !isSending
                         Layout.fillWidth: true
                         Layout.maximumWidth: 360
                         Layout.preferredHeight: QbxTheme.formRowHeight
                         model: walletManager ? walletManager.wallets : []
-                        onActivated: {
+                        onActivated: function(index) {
                             if (walletManager && walletManager.wallets && index >= 0 && index < walletManager.wallets.length) {
                                 var w = walletManager.wallets[index]
                                 if (w !== selectedWallet) {
@@ -660,7 +677,7 @@ Page {
                         Layout.fillWidth: true
                         Layout.maximumWidth: 640
                         Layout.preferredHeight: QbxTheme.formRowHeight
-                        enabled: fundedFromAddresses.length > 0 && !isLoadingBalances
+                        enabled: fundedFromAddresses.length > 0 && !isLoadingBalances && !isSending
                         model: fundedFromAddresses
                         textRole: "label"
                         onCurrentIndexChanged: updateFromBalanceText()
@@ -777,22 +794,30 @@ Page {
             compact: true
             title: "Result"
 
-            TextArea {
+            ScrollView {
+                id: receiptScroll
+                contentWidth: availableWidth
                 Layout.fillWidth: true
-                Layout.preferredHeight: 120
-                readOnly: true
-                text: resultLog
-                wrapMode: TextArea.WrapAnywhere
-                color: resultLog.indexOf("ERROR") === 0 ? QbxTheme.error : QbxTheme.textPrimary
-                font.pixelSize: 12
-                font.family: "Consolas,Courier New,monospace"
-                background: Rectangle {
-                    color: QbxTheme.bgInput
-                    radius: QbxTheme.radiusSmall
-                    border.color: QbxTheme.border
+                Layout.preferredHeight: 160
+                clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                TextArea {
+                    width: receiptScroll.availableWidth
+                    selectByMouse: true
+                    readOnly: true
+                    text: resultLog
+                    wrapMode: TextArea.WrapAnywhere
+                    color: resultLog.indexOf("ERROR") === 0 ? QbxTheme.error : QbxTheme.textPrimary
+                    font.pixelSize: 12
+                    font.family: "Consolas,Courier New,monospace"
+                    background: Rectangle {
+                        color: QbxTheme.bgInput
+                        radius: QbxTheme.radiusSmall
+                        border.color: QbxTheme.border
+                    }
+                    placeholderText: "TXID or error will appear here…"
+                    placeholderTextColor: QbxTheme.textMuted
                 }
-                placeholderText: "TXID or error will appear here…"
-                placeholderTextColor: QbxTheme.textMuted
             }
         }
     }

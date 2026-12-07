@@ -19,17 +19,25 @@ rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR"
 cp "$EXE" "$BUNDLE_DIR/"
 
-# Copy embedded node binaries if present next to build output
-for bin in qbitx qbitx-cli qbitx-tx; do
-  if [[ -f "$BUILD_DIR/$bin.exe" ]]; then
-    cp "$BUILD_DIR/$bin.exe" "$BUNDLE_DIR/"
-  elif [[ -f "$PROJECT_ROOT/../bin/$bin.exe" ]]; then
-    cp "$PROJECT_ROOT/../bin/$bin.exe" "$BUNDLE_DIR/"
-  fi
-done
+# Core v0.4.0 published Windows archive; verify before extracting executables.
+: "${CORE_ARCHIVE:?Set CORE_ARCHIVE to qbitx-v0.4.0-windows.zip}"
+python3 - "$CORE_ARCHIVE" "$BUNDLE_DIR" <<'PY'
+import hashlib, pathlib, sys, zipfile
+archive, destination = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+expected = "094b5da54c2ccf26fcb156efe60b6df0b5e8c2e27685d67fe9db5cea47900c09"
+if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+    raise SystemExit("Core archive SHA-256 mismatch; expected published v0.4.0 Windows archive")
+with zipfile.ZipFile(archive) as package:
+    for name in ("qbitx.exe", "qbitx-cli.exe"):
+        (destination / name).write_bytes(package.read(name))
+PY
 
 echo "Running windeployqt…"
-"$WINDEPLOYQT" --qmldir "$PROJECT_ROOT/qml" --no-translations "$BUNDLE_DIR/qbitx-gui.exe"
+if command -v wslpath >/dev/null && [[ "$WINDEPLOYQT" == *.exe ]]; then
+  "$WINDEPLOYQT" --qmldir "$(wslpath -w "$PROJECT_ROOT/qml")" --no-translations "$(wslpath -w "$BUNDLE_DIR/qbitx-gui.exe")"
+else
+  "$WINDEPLOYQT" --qmldir "$PROJECT_ROOT/qml" --no-translations "$BUNDLE_DIR/qbitx-gui.exe"
+fi
 
 # Never ship local runtime / wallet / chain data in the installer bundle
 RUNTIME_PATTERNS=(

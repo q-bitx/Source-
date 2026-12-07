@@ -13,12 +13,12 @@ Rectangle {
     radius: QbxTheme.radiusMedium
     border.color: QbxTheme.border
     border.width: 1
-    implicitHeight: Math.max(compact ? 0 : QbxTheme.cardMinHeight, contentColumn.implicitHeight + 28)
+    implicitHeight: Math.max(compact ? 0 : QbxTheme.cardMinHeight, contentColumn.implicitHeight + 40)
 
     ColumnLayout {
         id: contentColumn
         anchors.fill: parent
-        anchors.margins: 16
+        anchors.margins: 20
         spacing: 12
 
         Text {
@@ -26,14 +26,17 @@ Rectangle {
             visible: text !== ""
             font.pixelSize: 15
             font.weight: Font.DemiBold
-            color: QbxTheme.accentGlow
+            color: QbxTheme.textPrimary
             Layout.fillWidth: true
+            Layout.alignment: Qt.AlignTop
         }
 
         ColumnLayout {
             id: innerContent
             Layout.fillWidth: true
-            spacing: 6
+            spacing: 10
+            Layout.alignment: Qt.AlignTop
         }
+        Item { Layout.fillHeight: true }
     }
 }

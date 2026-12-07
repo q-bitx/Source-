@@ -12,18 +12,19 @@ Item {
     readonly property int columnWidth: Math.min(QbxTheme.contentMaxWidth, contentWidth)
 
     ScrollView {
+        id: pageScroll
+        padding: QbxTheme.pagePadding
         anchors.fill: parent
         clip: true
+        contentWidth: availableWidth
+        contentHeight: contentColumn.implicitHeight
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
         ColumnLayout {
             id: contentColumn
             width: root.columnWidth
-            anchors.left: parent.left
-            anchors.leftMargin: QbxTheme.pagePadding
-            anchors.top: parent.top
-            anchors.topMargin: QbxTheme.pagePadding
-            anchors.bottomMargin: QbxTheme.pagePadding
+            x: 0
+            y: 0
             spacing: 20
         }
     }

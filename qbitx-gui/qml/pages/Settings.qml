@@ -6,6 +6,7 @@ import "../theme" 1.0
 
 Page {
     id: settingsPage
+    signal reindexRequested()
     background: Rectangle { color: "transparent" }
 
     function refresh() {
@@ -77,6 +78,41 @@ Page {
                     placeholderText: "Leave empty for default"
                     text: settingsManager.datadir
                     onEditingFinished: settingsManager.datadir = text
+                }
+                QbxButton {
+                    text: "Save data directory"
+                    onClicked: settingsManager.datadir = datadirField.text
+                }
+                Label {
+                    text: "Restart the wallet to use the saved directory. Existing wallet and blockchain data are not moved."
+                    color: QbxTheme.textSecondary
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: 12
+                }
+            }
+        }
+
+        QbxCard {
+            Layout.fillWidth: true
+            title: "Blockchain maintenance"
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                QbxButton {
+                    text: "Reindex Blockchain"
+                    enabled: !nodeManager.reindexing && (!nodeManager.running || rpcBootstrap.rpcReady)
+                    onClicked: settingsPage.reindexRequested()
+                }
+                Label {
+                    visible: nodeManager.reindexing
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    text: nodeManager.reindexProgress
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    color: QbxTheme.textSecondary
+                    textFormat: Text.PlainText
                 }
             }
         }

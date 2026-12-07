@@ -8,6 +8,10 @@ Page {
     id: addressesPage
     background: Rectangle { color: "transparent" }
 
+    property int _requestSerial: 0
+    property string _activeLoadToken: ""
+    property string _generateTag: ""
+    property var _createdByWallet: ({})
     property var addressList: []
     property bool isLoading: false
     property string lastGeneratedAddress: ""
@@ -65,12 +69,26 @@ Page {
         }
     }
 
+    function rpcArray(value) {
+        var result = []
+        if (value && typeof value.length === "number")
+            for (var i = 0; i < value.length; ++i) result.push(value[i])
+        return result
+    }
+
+    function generateAddress(wallet) {
+        generateDialogChosenWallet = wallet
+        _generateTag = "new-address:" + (++_requestSerial) + ":" + wallet
+        cliBridge.callWithTag("getnewaddress", ["", "pq"], wallet, _generateTag)
+    }
+
     function resetLoadState(walletTag) {
         _recvListResult = null
         _balListResult = null
         _recvDone = false
         _balDone = false
         _loadWalletTag = walletTag
+        _activeLoadToken = (++_requestSerial) + ":" + walletTag
     }
 
     function insertAddressImmediate(addr) {
@@ -159,6 +177,14 @@ Page {
             }
         }
 
+        // A successful creation must survive older snapshots or temporary RPC failures.
+        var created = _createdByWallet[selectedWallet] || []
+        for (var n = 0; n < created.length; ++n) {
+            if (!seen[created[n]]) {
+                seen[created[n]] = true
+                pushEntry(created[n], balanceMap[created[n]])
+            }
+        }
         addressList = merged
 
         if (balanceTotals && typeof balanceTotals === "object") {
@@ -193,11 +219,11 @@ Page {
         var balanceTotals = null
         if (_balListResult && typeof _balListResult === "object") {
             if (_balListResult.by_address !== undefined)
-                balanceList = (_balListResult.by_address instanceof Array) ? _balListResult.by_address : []
+                balanceList = rpcArray(_balListResult.by_address)
             if (_balListResult.totals !== undefined)
                 balanceTotals = _balListResult.totals
         }
-        var receiveList = (_recvListResult instanceof Array) ? _recvListResult : []
+        var receiveList = rpcArray(_recvListResult)
         mergeAndApplyAddresses(receiveList, balanceList, balanceTotals)
         if (errorLabel)
             errorLabel.text = ""
@@ -225,28 +251,51 @@ Page {
         cliBridge.callNamedWithTag("listreceivedbyaddress", {
             "minconf": 0,
             "include_empty": true
-        }, w, "recv:" + w)
+        }, w, "recv:" + _activeLoadToken)
 
         // minconf=1: depth>=1 -> confirmed, depth 0 (mempool) -> unconfirmed.
         // minconf=0 incorrectly classifies mempool outputs as confirmed.
         cliBridge.callNamedWithTag("getaddressbalances", {
             "minconf": 1,
             "include_unsafe": true
-        }, w, "bal:" + w)
+        }, w, "bal:" + _activeLoadToken)
     }
 
     Connections {
         target: cliBridge
         function onSuccessWithTag(result, tag) {
+            if (_generateTag !== "" && tag === _generateTag) {
+                _generateTag = ""
+                var addr = typeof result === "string" ? result.trim() : (result && result.address ? String(result.address) : "")
+                if (!addr) {
+                    isLoading = false
+                    errorLabel.text = "Address creation returned an invalid response"
+                    return
+                }
+                var wallet = generateDialogChosenWallet
+                var created = (_createdByWallet[wallet] || []).slice()
+                if (created.indexOf(addr) < 0) created.push(addr)
+                var cache = Object.assign({}, _createdByWallet)
+                cache[wallet] = created
+                _createdByWallet = cache
+                lastGeneratedAddress = addr
+                lastStatusMessage = "Generated address for wallet " + wallet + ": " + addr
+                errorLabel.text = ""
+                if (wallet === selectedWallet) {
+                    insertAddressImmediate(addr)
+                    loadAddresses(wallet)
+                } else isLoading = false
+                return
+            }
             if (selectedWallet === "")
                 return
-            if (tag === "recv:" + selectedWallet) {
-                _recvListResult = (result instanceof Array) ? result : []
+            if (tag === "recv:" + _activeLoadToken) {
+                _recvListResult = rpcArray(result)
                 _recvDone = true
                 tryApplyMergedAddresses()
                 return
             }
-            if (tag === "bal:" + selectedWallet) {
+            if (tag === "bal:" + _activeLoadToken) {
                 _balListResult = result
                 _balDone = true
                 tryApplyMergedAddresses()
@@ -254,15 +303,21 @@ Page {
             }
         }
         function onErrorOccurredWithTag(errorMessage, tag) {
+            if (_generateTag !== "" && tag === _generateTag) {
+                _generateTag = ""
+                isLoading = false
+                errorLabel.text = errorMessage
+                return
+            }
             if (selectedWallet === "")
                 return
-            if (tag === "recv:" + selectedWallet) {
+            if (tag === "recv:" + _activeLoadToken) {
                 _recvListResult = []
                 _recvDone = true
                 tryApplyMergedAddresses()
                 return
             }
-            if (tag === "bal:" + selectedWallet) {
+            if (tag === "bal:" + _activeLoadToken) {
                 _balListResult = { by_address: [] }
                 _balDone = true
                 if (errorLabel)
@@ -270,28 +325,6 @@ Page {
                 tryApplyMergedAddresses()
                 return
             }
-        }
-        function onSuccess(result) {
-            // getnewaddress (Generate PQ Address dialog) still uses untagged call
-            if (typeof result === "string" || (result && result.address)) {
-                var addr = (typeof result === "string") ? result : result.address
-                lastGeneratedAddress = addr
-                lastStatusMessage = "Generated address for wallet " + generateDialogChosenWallet + ": " + addr
-                if (errorLabel)
-                    errorLabel.text = ""
-                if (generateDialogChosenWallet === selectedWallet) {
-                    insertAddressImmediate(addr)
-                    loadAddresses(selectedWallet)
-                } else {
-                    isLoading = false
-                }
-            }
-        }
-        function onErrorOccurred(errorMessage) {
-            // getnewaddress or other untagged call failed
-            isLoading = false
-            if (errorLabel)
-                errorLabel.text = errorMessage
         }
     }
 
@@ -365,7 +398,7 @@ Page {
             isLoading = true
             if (errorLabel) errorLabel.text = ""
             lastStatusMessage = ""
-            cliBridge.call("getnewaddress", ["", "pq"], list[0])
+            generateAddress(list[0])
             return
         }
         generateWalletDialog.open()
@@ -412,7 +445,7 @@ Page {
                 Layout.maximumWidth: 360
                 Layout.preferredHeight: QbxTheme.formRowHeight
                 model: walletManager ? walletManager.wallets : []
-                onActivated: {
+                onActivated: function(index) {
                     if (walletManager && walletManager.wallets && index >= 0 && index < walletManager.wallets.length) {
                         var w = walletManager.wallets[index]
                         if (w !== selectedWallet) {
@@ -429,9 +462,12 @@ Page {
             }
             Rectangle {
                 visible: selectedWallet !== ""
-                height: 24
-                width: Math.min(activeWalletLabel.implicitWidth + 16, 180)
-                radius: QbxTheme.radiusSmall
+                implicitHeight: 28
+                implicitWidth: Math.min(activeWalletLabel.implicitWidth + 24, 180)
+                Layout.preferredWidth: implicitWidth
+                Layout.minimumWidth: implicitWidth
+                Layout.preferredHeight: implicitHeight
+                radius: height / 2
                 color: Qt.rgba(QbxTheme.accent.r, QbxTheme.accent.g, QbxTheme.accent.b, 0.12)
                 border.color: Qt.rgba(QbxTheme.accent.r, QbxTheme.accent.g, QbxTheme.accent.b, 0.35)
                 border.width: 1
@@ -441,7 +477,11 @@ Page {
 
                 Text {
                     id: activeWalletLabel
-                    anchors.centerIn: parent
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    verticalAlignment: Text.AlignVCenter
+                    horizontalAlignment: Text.AlignHCenter
                     text: selectedWallet !== "" ? selectedWallet : ""
                     font.pixelSize: 11
                     font.weight: Font.DemiBold
@@ -505,7 +545,7 @@ Page {
                     isLoading = true
                     if (errorLabel) errorLabel.text = ""
                     lastStatusMessage = ""
-                    cliBridge.call("getnewaddress", ["", "pq"], w)
+                    generateAddress(w)
                 }
             }
 
@@ -587,7 +627,7 @@ Page {
                         Text { Layout.preferredWidth: 72; text: "Immature"; font.bold: true; font.pixelSize: 11; color: QbxTheme.textSecondary; horizontalAlignment: Text.AlignRight }
                         Text { Layout.preferredWidth: 48; text: "UTXOs"; font.bold: true; font.pixelSize: 11; color: QbxTheme.textSecondary; horizontalAlignment: Text.AlignRight }
                         Text { Layout.preferredWidth: 72; text: "Total"; font.bold: true; font.pixelSize: 11; color: QbxTheme.textSecondary; horizontalAlignment: Text.AlignRight }
-                        Text { Layout.preferredWidth: 52; text: "Copy"; font.bold: true; font.pixelSize: 11; color: QbxTheme.textSecondary; horizontalAlignment: Text.AlignHCenter }
+                        Text { Layout.preferredWidth: 72; Layout.minimumWidth: 72; Layout.maximumWidth: 72; text: "Copy"; font.bold: true; font.pixelSize: 11; color: QbxTheme.textSecondary; horizontalAlignment: Text.AlignHCenter }
                     }
                 }
 
@@ -636,7 +676,9 @@ Page {
                             horizontalAlignment: Text.AlignRight
                         }
                         QbxButton {
-                            Layout.preferredWidth: 52
+                            Layout.preferredWidth: 72
+                            Layout.minimumWidth: 72
+                            Layout.maximumWidth: 72
                             text: "Copy"
                             compact: true
                             enabled: !!(modelData && modelData.address)

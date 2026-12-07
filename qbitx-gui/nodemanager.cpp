@@ -145,6 +145,24 @@ void NodeManager::handleLine(const QString &text, bool isStderr)
     const QString prefixed = QStringLiteral("[%1] %2").arg(QLatin1String(channelLabel), text);
     emit nodeOutput(prefixed);
 
+    if (isStderr) {
+        if (text.contains(QStringLiteral("restart with -reindex"), Qt::CaseInsensitive))
+            m_reindexSuggested = true;
+        if (text.startsWith(QStringLiteral("Error:"), Qt::CaseInsensitive) ||
+            text.contains(QStringLiteral("restart with -reindex"), Qt::CaseInsensitive)) {
+            if (!m_startupDiagnostic.isEmpty())
+                m_startupDiagnostic += QLatin1Char('\n');
+            m_startupDiagnostic += text;
+        }
+    } else if (text.contains(QStringLiteral("Reindexing block file "))) {
+        m_reindexing = true;
+        m_reindexProgress = text.mid(text.indexOf(QStringLiteral("Reindexing block file ")));
+        emit reindexChanged();
+    } else if (m_reindexing && text.contains(QStringLiteral("Reindexing finished"))) {
+        m_reindexProgress = QStringLiteral("Block files indexed. Waiting for Core and wallets...");
+        emit reindexChanged();
+    }
+
     if (m_debugNodeOutput) {
         if (isStderr)
             qWarning() << "NodeManager:" << prefixed;
@@ -153,8 +171,10 @@ void NodeManager::handleLine(const QString &text, bool isStderr)
         return;
     }
 
-    if (isStderr)
+    if (isStderr) {
         ++m_stderrLinesSinceSummary;
+        qWarning() << "NodeManager:" << prefixed;
+    }
     else
         ++m_stdoutLinesSinceSummary;
 }
@@ -186,7 +206,56 @@ void NodeManager::flushOutputSummary()
     }
 }
 
-bool NodeManager::startNode()
+bool NodeManager::setDataDir(const QString &dir)
+{
+    if (m_process->state() != QProcess::NotRunning)
+        return false;
+    QString path = QDir::fromNativeSeparators(dir.trimmed());
+    if (path.isEmpty())
+        path = defaultDataDir();
+    else if (path == QStringLiteral("~"))
+        path = QDir::homePath();
+    else if (path.startsWith(QStringLiteral("~/")))
+        path = QDir::home().filePath(path.mid(2));
+    else if (QDir::isRelativePath(path))
+        path = QDir::home().absoluteFilePath(path);
+    m_dataDir = QDir::cleanPath(path);
+    return true;
+}
+
+void NodeManager::setStartupError(const QString &message, bool reindexRequired)
+{
+    m_startupError = message;
+    m_reindexRequired = reindexRequired;
+    emit startupErrorChanged();
+}
+
+void NodeManager::requestReindex()
+{
+    if (reindexing() || m_shutdownInProgress)
+        return;
+
+    if (!isRunning()) {
+        startNode(true);
+        return;
+    }
+
+    m_reindexPending = true;
+    m_reindexProgress = QStringLiteral("Stopping Core before reindexing...");
+    emit reindexChanged();
+    requestGracefulShutdown();
+}
+
+void NodeManager::rpcBecameReady()
+{
+    if (!m_reindexing)
+        return;
+    m_reindexing = false;
+    m_reindexProgress.clear();
+    emit reindexChanged();
+}
+
+bool NodeManager::startNode(bool reindex)
 {
     if (m_process->state() != QProcess::NotRunning) {
         qDebug() << "NodeManager: startNode skipped (already running)";
@@ -196,6 +265,13 @@ bool NodeManager::startNode()
     m_stopRequested = false;
     m_shutdownInProgress = false;
     m_shutdownCompleted = false;
+    m_lastExitClean = false;
+    m_reindexSuggested = false;
+    m_startupDiagnostic.clear();
+    setStartupError({});
+    m_reindexing = reindex;
+    m_reindexProgress = reindex ? QStringLiteral("Starting Core with -reindex...") : QString();
+    emit reindexChanged();
     m_stdoutBuf.clear();
     m_stderrBuf.clear();
     m_stdoutLinesSinceSummary = 0;
@@ -207,6 +283,9 @@ bool NodeManager::startNode()
             "QBitX node executable (qbitx) was not found. Install or build qbitx and place it next to "
             "the GUI, or under a known build path (see logs for search list).");
         qWarning() << "NodeManager:" << err;
+        m_reindexing = false;
+        emit reindexChanged();
+        setStartupError(err);
         emit nodeError(err);
         return false;
     }
@@ -214,6 +293,9 @@ bool NodeManager::startNode()
     if (!QDir().mkpath(m_dataDir)) {
         const QString err = QStringLiteral("Failed to create data directory: %1").arg(m_dataDir);
         qWarning() << "NodeManager:" << err;
+        m_reindexing = false;
+        emit reindexChanged();
+        setStartupError(err);
         emit nodeError(err);
         return false;
     }
@@ -224,13 +306,18 @@ bool NodeManager::startNode()
 
     m_startedEmitted = false;
     emit nodeStarting();
+    QBitXEmbedded::resetRpcCredentials();
 
     QStringList args;
     args << QStringLiteral("-server=1");
     args << QStringLiteral("-printtoconsole");
-    args << QStringLiteral("-rpcuser=qbx");
-    args << QStringLiteral("-rpcpassword=qbx_local_wallet");
-    args << QStringLiteral("-datadir=%1").arg(m_dataDir);
+    QBitXEmbedded::appendConnectionCliArgsForDatadir(m_dataDir, &args);
+
+    if (reindex) {
+        // Pruned reindex can remove block files. Keep pruning disabled for this process.
+        args << QStringLiteral("-reindex") << QStringLiteral("-prune=0");
+        qInfo() << "NodeManager: starting one-shot blockchain reindex";
+    }
 
     m_process->setProgram(m_nodePath);
     m_process->setArguments(args);
@@ -240,6 +327,9 @@ bool NodeManager::startNode()
         const QString err = QStringLiteral("Failed to start qbitx process: %1")
                                 .arg(m_process->errorString());
         qWarning() << "NodeManager:" << err;
+        m_reindexing = false;
+        emit reindexChanged();
+        setStartupError(err);
         emit nodeError(err);
         m_nodePath.clear();
         return false;
@@ -370,6 +460,18 @@ void NodeManager::onGracefulExitTimeout()
         return;
     }
 
+    if (m_reindexPending) {
+        disconnect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                   this, &NodeManager::onNodeExitAfterStop);
+        m_reindexPending = false;
+        m_shutdownInProgress = false;
+        m_stopRequested = false;
+        m_reindexProgress.clear();
+        emit reindexChanged();
+        setStartupError(QStringLiteral("Core did not stop cleanly. Reindex was not started."));
+        return;
+    }
+
     qWarning() << "NodeManager: terminate fallback used (node did not exit after RPC stop)";
     m_process->terminate();
     m_terminateTimer->start();
@@ -397,6 +499,17 @@ void NodeManager::completeGracefulShutdown()
     m_shutdownInProgress = false;
     m_shutdownCompleted = true;
     qInfo() << "NodeManager: embedded node shutdown complete";
+    if (m_reindexPending) {
+        m_reindexPending = false;
+        if (m_lastExitClean) {
+            QTimer::singleShot(0, this, [this] { startNode(true); });
+        } else {
+            m_reindexProgress.clear();
+            emit reindexChanged();
+            setStartupError(QStringLiteral("Core did not stop cleanly. Reindex was not started."));
+        }
+        return;
+    }
     emit gracefulShutdownFinished();
 }
 
@@ -440,12 +553,15 @@ void NodeManager::onProcessStarted()
 {
     m_startedEmitted = true;
     qDebug() << "NodeManager: node process started (PID" << m_process->processId() << ")";
+    emit runningChanged();
     emit nodeStarted();
 }
 
 void NodeManager::onProcessFinished(int exitCode, QProcess::ExitStatus status)
 {
-    Q_UNUSED(status);
+    m_lastExitClean = status == QProcess::NormalExit && exitCode == 0;
+    onReadyReadStdout();
+    onReadyReadStderr();
 
     if (m_outputSummaryTimer->isActive())
         m_outputSummaryTimer->stop();
@@ -466,6 +582,17 @@ void NodeManager::onProcessFinished(int exitCode, QProcess::ExitStatus status)
     m_stderrBuf.clear();
 
     qDebug() << "NodeManager: node process finished, exit code:" << exitCode;
+    if (m_reindexing) {
+        m_reindexing = false;
+        m_reindexProgress.clear();
+        emit reindexChanged();
+    }
+    if (m_startedEmitted && !m_stopRequested) {
+        const QString message = m_startupDiagnostic.isEmpty()
+            ? QStringLiteral("Core stopped (exit code %1). See the node log.").arg(exitCode)
+            : m_startupDiagnostic;
+        setStartupError(message, m_reindexSuggested);
+    }
     if (m_startedEmitted && exitCode != 0 && !m_stopRequested) {
         emit nodeError(
             QStringLiteral("QBitX node exited unexpectedly (code %1)").arg(exitCode));
@@ -473,6 +600,7 @@ void NodeManager::onProcessFinished(int exitCode, QProcess::ExitStatus status)
     m_startedEmitted = false;
     if (!m_shutdownInProgress)
         m_stopRequested = false;
+    emit runningChanged();
     emit nodeStopped();
 }
 
