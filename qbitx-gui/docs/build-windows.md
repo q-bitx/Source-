@@ -57,13 +57,13 @@ Set before running the script or cmake:
 - `QT_MINGW` / `Qt6_DIR`: Qt for MinGW (target).
 - `QT_HOST` / `QT_HOST_PATH`: Qt for host (moc, rcc, uic).
 
-## Core 0.4.0 bundle and installer
+## Core 0.4.2 bundle and installer
 
-The bundle requires the official `qbitx-v0.4.0-windows.zip` archive and checks its
+The bundle requires the official `qbitx-v0.4.2-windows-x64.zip` archive and checks its
 published SHA-256. Missing or mismatched Core binaries must not be packaged.
 
 ```bash
-CORE_ARCHIVE=/path/to/qbitx-v0.4.0-windows.zip ./scripts/bundle-win.sh
+CORE_ARCHIVE=/path/to/qbitx-v0.4.2-windows-x64.zip ./scripts/bundle-win.sh
 ```
 
 Compile `installer/qbitx-wallet.iss` using Inno Setup 6 on Windows. The destination
@@ -73,5 +73,22 @@ An explicit manual CLI path remains supported. Wallet/blockchain data stays in
 the existing data directory when changing the installation destination.
 
 Before distributing, check installation and upgrade to a custom path containing
-spaces, launch/close, CLI version 0.4.0, and a send on a disposable test wallet.
+spaces, launch/close, CLI version 0.4.2, and a send on a disposable test wallet.
 After an ambiguous send failure, check history before retrying.
+
+
+### Published Windows installer
+
+The release GUI was built with Qt 6.6.3 (MinGW x64 target, Linux host tools),
+`CMAKE_BUILD_TYPE=Release`, and `QBITX_GUI_DISABLE_VULKAN=ON`.
+Strip the linked executable with `x86_64-w64-mingw32-strip --strip-unneeded`.
+
+For the published payload, use the Qt and MinGW runtime files extracted from
+`QBitX-Wallet-Setup-0.4.0.exe` (SHA-256
+`bd8432abff1a6cb61c4ab07f3c5cecf6871bc843cb41c231d3225b51ee7c077e`).
+Stage those files in `portable/` next to `installer/`, and replace
+`qbitx-gui.exe` with the stripped build and `qbitx.exe` and `qbitx-cli.exe`
+with the binaries from the official v0.4.2 x64 ZIP. Keep the icon under
+`assets/` alongside those directories. Compile the checked-in
+`installer/qbitx-wallet.iss` with Inno Setup 6. The installer build may embed
+timestamps. Compare the bundled executables independently of the installer hash.

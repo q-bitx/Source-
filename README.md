@@ -83,6 +83,7 @@ Users, miners, pools and exchanges should keep nodes updated, monitor activation
 | Package | Download |
 | --- | --- |
 | Linux Core + CLI (x86-64) | [qbitx-v0.4.2-linux.tar.gz](https://github.com/q-bitx/Source-/releases/download/v0.4.2/qbitx-v0.4.2-linux.tar.gz) |
+| Windows desktop wallet installer (x64) | [QBitX-Wallet-Setup-0.4.2.exe](https://github.com/q-bitx/Source-/releases/download/v0.4.2/QBitX-Wallet-Setup-0.4.2.exe) |
 | Windows Core + CLI (x64) | [qbitx-v0.4.2-windows-x64.zip](https://github.com/q-bitx/Source-/releases/download/v0.4.2/qbitx-v0.4.2-windows-x64.zip) |
 | Linux desktop wallet v0.4.0 with Core v0.4.2 | [QBitX-Wallet-0.4.0-Core-0.4.2-linux-x86_64.tar.gz](https://github.com/q-bitx/Source-/releases/download/v0.4.2/QBitX-Wallet-0.4.0-Core-0.4.2-linux-x86_64.tar.gz) |
 | SHA-256 checksums | [SHA256SUMS.txt](https://github.com/q-bitx/Source-/releases/download/v0.4.2/SHA256SUMS.txt) |
@@ -157,7 +158,9 @@ In another terminal:
 
 ## 🪟 Quick start: Windows
 
-Download and extract the [Windows x64 Core and CLI ZIP](https://github.com/q-bitx/Source-/releases/download/v0.4.2/qbitx-v0.4.2-windows-x64.zip).
+For the desktop wallet, download and run the [Windows x64 GUI installer](https://github.com/q-bitx/Source-/releases/download/v0.4.2/QBitX-Wallet-Setup-0.4.2.exe). It includes Core and CLI v0.4.2 and keeps the existing data directory. If Core reports that its block index needs repair, use **Reindex Blockchain** in Settings or in the startup error dialog.
+
+For command-line use, download and extract the [Windows x64 Core and CLI ZIP](https://github.com/q-bitx/Source-/releases/download/v0.4.2/qbitx-v0.4.2-windows-x64.zip).
 
 Included Windows command-line programs:
 

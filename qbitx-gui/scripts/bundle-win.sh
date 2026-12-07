@@ -19,17 +19,17 @@ rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR"
 cp "$EXE" "$BUNDLE_DIR/"
 
-# Core v0.4.0 published Windows archive; verify before extracting executables.
-: "${CORE_ARCHIVE:?Set CORE_ARCHIVE to qbitx-v0.4.0-windows.zip}"
+# Core v0.4.2 published Windows archive; verify before extracting executables.
+: "${CORE_ARCHIVE:?Set CORE_ARCHIVE to qbitx-v0.4.2-windows-x64.zip}"
 python3 - "$CORE_ARCHIVE" "$BUNDLE_DIR" <<'PY'
 import hashlib, pathlib, sys, zipfile
 archive, destination = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-expected = "094b5da54c2ccf26fcb156efe60b6df0b5e8c2e27685d67fe9db5cea47900c09"
+expected = "994bc7f29ee4fb4185a5c43d2e1fd4ead52bad6818d23c198bdddf3b333ab050"
 if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
-    raise SystemExit("Core archive SHA-256 mismatch; expected published v0.4.0 Windows archive")
+    raise SystemExit("Core archive SHA-256 mismatch; expected published v0.4.2 Windows archive")
 with zipfile.ZipFile(archive) as package:
     for name in ("qbitx.exe", "qbitx-cli.exe"):
-        (destination / name).write_bytes(package.read(name))
+        (destination / name).write_bytes(package.read(f"qbitx-v0.4.2-windows-x64/{name}"))
 PY
 
 echo "Running windeployqt…"
